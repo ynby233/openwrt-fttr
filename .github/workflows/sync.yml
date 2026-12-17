@@ -16,16 +16,16 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: true
-      - name: Fast-forward from upstream
+      - name: Merge upstream while retaining fork patches
         run: |
           git remote add upstream https://github.com/LazuliKao/openwrt-fttr.git
           git fetch --no-tags upstream main
           if git merge-base --is-ancestor HEAD upstream/main; then
             git merge --ff-only upstream/main
-            git push origin main
           elif git merge-base --is-ancestor upstream/main HEAD; then
             echo 'Fork is already ahead of upstream'
+            exit 0
           else
-            echo 'Fork and upstream have diverged, manual review required' >&2
-            exit 1
+            git merge --no-edit upstream/main
           fi
+          git push origin main
