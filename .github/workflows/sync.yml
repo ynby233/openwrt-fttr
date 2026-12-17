@@ -18,6 +18,8 @@ jobs:
           persist-credentials: true
       - name: Merge upstream while retaining fork patches
         run: |
+          git config user.name 'ynby233'
+          git config user.email '66964222+ynby233@users.noreply.github.com'
           git remote add upstream https://github.com/LazuliKao/openwrt-fttr.git
           git fetch --no-tags upstream main
           if git merge-base --is-ancestor HEAD upstream/main; then
