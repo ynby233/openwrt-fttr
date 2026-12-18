@@ -8,26 +8,16 @@ permissions:
 concurrency: upstream-main-sync
 jobs:
   sync:
-    if: github.repository == 'ynby233/openwrt-fttr'
+    if: github.repository == 'ynby233/openwrt-fttr' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: true
-      - name: Merge upstream while retaining fork patches
+      - name: Merge clean changes and verify ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name 'ynby233'
-          git config user.email '66964222+ynby233@users.noreply.github.com'
-          git remote add upstream https://github.com/LazuliKao/openwrt-fttr.git
-          git fetch --no-tags upstream main
-          if git merge-base --is-ancestor HEAD upstream/main; then
-            git merge --ff-only upstream/main
-          elif git merge-base --is-ancestor upstream/main HEAD; then
-            echo 'Fork is already ahead of upstream'
-            exit 0
-          else
-            git merge --no-edit upstream/main
-          fi
-          git push origin main
+          set -euo pipefail
+          sha=$(gh api repos/LazuliKao/openwrt-fttr/git/ref/heads/main --jq .object.sha)
+          gh api "repos/$GITHUB_REPOSITORY/merges" -X POST -f base=main -f head="$sha" --silent
+          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .behind_by)" = 0
+          echo "Synced $sha" >> "$GITHUB_STEP_SUMMARY"
