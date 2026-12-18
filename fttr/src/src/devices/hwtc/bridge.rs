@@ -53,7 +53,8 @@ pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io:
         entity,
         &me::gem_iw(entity, entity, 1),
         &[1, 2, 3, 4, 7],
-    )?;
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("HWTC GEM IW setup failed: {e}")))?;
     for (instance, number, tp, pointer) in [
         (0x201u16, 1u8, 1u8, 0x101u16),
         (0x202, 2, 1, 0x102),

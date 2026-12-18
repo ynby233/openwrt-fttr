@@ -17,6 +17,7 @@ pub mod model;
 #[cfg(feature = "mqtt")]
 pub mod mqtt;
 pub mod mqtt_identity;
+pub(crate) mod net_util;
 /// Optional offload API; implementations live with their hardware platform.
 pub mod npu {
     #[cfg(not(all(
@@ -56,6 +57,12 @@ pub mod platform;
 pub mod pon_engine;
 pub mod provisioning;
 mod runtime;
+#[cfg(any(
+    feature = "smartlink",
+    feature = "smartlink-diagnostics",
+    all(feature = "diagnostics", feature = "device-hwtc")
+))]
+pub mod smartlink;
 pub mod startup_config;
 #[cfg(any(feature = "mqtt", test))]
 mod telemetry_sources;

@@ -239,6 +239,9 @@ pub fn configure_authenticated_cwmp_settings(
     }
 }
 
+mod smartlink;
+pub(crate) use smartlink::*;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub business: bool,
@@ -497,6 +500,20 @@ pub(crate) fn select_explicit(
             let _ = (equipment, serial);
             Adapter::Unavailable
         }
+    }
+}
+
+pub fn supports_command_provisioning(adapter: &str) -> bool {
+    cfg!(all(feature = "device-hl202", feature = "mqtt")) && adapter == "hl202"
+}
+pub(crate) fn mqtt_report_resources() -> serde_json::Value {
+    #[cfg(feature = "device-hl202")]
+    {
+        hl202::telemetry::store::usage()
+    }
+    #[cfg(not(feature = "device-hl202"))]
+    {
+        serde_json::Value::Null
     }
 }
 
@@ -973,18 +990,5 @@ mod tests {
         for adapter in ["generic", "hwtc-hw", "vendor-cm-candidate", "hl202", ""] {
             assert!(cwmp_optical_source(adapter).is_none(), "{adapter}");
         }
-    }
-}
-pub fn supports_command_provisioning(adapter: &str) -> bool {
-    cfg!(all(feature = "device-hl202", feature = "mqtt")) && adapter == "hl202"
-}
-pub(crate) fn mqtt_report_resources() -> serde_json::Value {
-    #[cfg(feature = "device-hl202")]
-    {
-        hl202::telemetry::store::usage()
-    }
-    #[cfg(not(feature = "device-hl202"))]
-    {
-        serde_json::Value::Null
     }
 }

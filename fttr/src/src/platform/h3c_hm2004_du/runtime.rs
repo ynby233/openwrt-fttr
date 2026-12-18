@@ -680,6 +680,8 @@ async fn run_async(platform: PlatformContext) {
             let mut online: BTreeMap<u8, RangingSession> = BTreeMap::new();
             let mut pending_cleanup = BTreeSet::new();
             let mut services = super::service::Services::new(platform, service_states);
+            #[cfg(feature = "device-hwtc")]
+            let mut private_ploam = crate::devices::hwtc::PrivatePloamManager::<()>::default();
             let mut grant_cycle = 0usize;
             let mut optics = OpticalActor { state };
             let mut mac_poll = crate::controller::pon_mac::Poll::default();
@@ -746,8 +748,32 @@ async fn run_async(platform: PlatformContext) {
                     runtime.compensation.error = Some(error.to_string());
                 }
                 if stopping.load(Ordering::Acquire) || !ready || !mac_allowed || optics.state != OpticalState::Enabled {
+                    #[cfg(feature = "device-hwtc")]
+                    private_ploam.clear(&mut services.states.lock().unwrap());
                     thread::sleep(Duration::from_millis(10));
                     continue;
+                }
+                #[cfg(feature = "device-hwtc")]
+                {
+                    let outgoing = {
+                        let mut states = services.states.lock().unwrap();
+                        private_ploam.sync_online(
+                            &mut states,
+                            online.iter().map(|(&id, reg)| (id, reg.serial, 0, ())),
+                            |_, _| true,
+                            Instant::now(),
+                        );
+                        private_ploam.drain_outgoing(Instant::now())
+                    };
+                    for (id, (), frame) in outgoing {
+                        if let Err(error) = bosa::send_ploam_msg(&frame.to_bytes()) {
+                            tx_errors += 1;
+                            private_ploam.mark_send_failed(id);
+                            eprintln!("[-] ONU {id} private PLOAM send failed: {error}");
+                        } else {
+                            tx_ok += 1;
+                        }
+                    }
                 }
                 for id in pending_cleanup.clone() {
                     if let Ok(_lock) = crate::platform::openwrt::onu_lock::lock_onu(id) {
@@ -885,9 +911,18 @@ async fn run_async(platform: PlatformContext) {
                         break;
                     }
                     rx_frames += 1;
-                    // Keep the Password payload out of logs even on CRC failure.
-                    if rx_data.get(1) != Some(&PLOAM_UPSTREAM_PASSWORD)
-                        && (rx_data.get(1) != Some(&4) || last_idle_sample.elapsed() >= Duration::from_secs(30))
+                    // Keep private PLOAM and Password payloads out of logs even on CRC failure.
+                    #[cfg(feature = "device-hwtc")]
+                    let is_private_ploam = rx_data
+                        .get(1)
+                        .copied()
+                        .is_some_and(crate::devices::hwtc::is_private_ploam_message);
+                    #[cfg(not(feature = "device-hwtc"))]
+                    let is_private_ploam = matches!(rx_data.get(1), Some(0xee | 0xf0..=0xf4));
+                    if !is_private_ploam
+                        && rx_data.get(1) != Some(&PLOAM_UPSTREAM_PASSWORD)
+                        && (rx_data.get(1) != Some(&4)
+                            || last_idle_sample.elapsed() >= Duration::from_secs(30))
                     {
                         println!("[*] Upstream PLOAM raw: {:02X?}", rx_data);
                         if rx_data.get(1) == Some(&4) {
@@ -896,6 +931,16 @@ async fn run_async(platform: PlatformContext) {
                     }
                     if let Some(frame) = PloamFrame::from_bytes(&rx_data) {
                         rx_valid += 1;
+                        #[cfg(feature = "device-hwtc")]
+                        if private_ploam.contains_onu(frame.onu_id) {
+                            private_ploam.receive(
+                                &frame,
+                                &mut services.states.lock().unwrap(),
+                                Instant::now(),
+                            );
+                        }
+                        #[cfg(not(feature = "device-hwtc"))]
+                        let _ = frame;
                         if let Some(session) = ranging.as_mut() {
                             session.observe(&rx_data, Instant::now());
                         }
@@ -1162,6 +1207,8 @@ async fn run_async(platform: PlatformContext) {
     }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "smartlink")]
+    crate::smartlink::service::stop_runtime();
     #[cfg(feature = "acs")]
     crate::acs::shutdown();
     if restart {

@@ -624,6 +624,9 @@ fn registration_mismatch() -> io::Error {
     io::Error::other("ONU identity/registration generation mismatch")
 }
 
+#[cfg(all(feature = "device-hwtc", feature = "diagnostics"))]
+mod k155_recy_probe;
+
 fn registration_serial(raw: &[u8; 8]) -> String {
     let [a, b, c, d] = raw[4..] else {
         unreachable!()
@@ -2170,6 +2173,10 @@ async fn run_async(platform: PlatformContext) {
                 }
             }
             let mut services = service::Services::new(platform, states_loop);
+            #[cfg(feature = "device-hwtc")]
+            let mut private_ploam = crate::devices::hwtc::PrivatePloamManager::<([u8; 8], u64)>::default();
+            #[cfg(all(feature = "device-hwtc", feature = "diagnostics"))]
+            let mut recy_probe = k155_recy_probe::Probe::default();
             let mut optics = OpticalActor { state };
             let mut observation_start = Instant::now();
             let mut last_timeout_check = Instant::now();
@@ -2278,6 +2285,8 @@ async fn run_async(platform: PlatformContext) {
                 }
                 if !ready_loop.load(Ordering::Acquire) || optics.state != OpticalState::Enabled
                     || crate::controller::pon_mac::snapshot().tx_enabled != Some(true) {
+                    #[cfg(feature = "device-hwtc")]
+                    private_ploam.clear(&mut services.states.lock().unwrap());
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -2543,18 +2552,29 @@ async fn run_async(platform: PlatformContext) {
                                 && current.serial_number == candidate.serial_number
                         })
                     });
+                    #[cfg(feature = "device-hwtc")]
+                    let private_frames: Vec<_> = report.ploams.iter()
+                        .filter(|record| !record.stock_error_flag() && crate::devices::hwtc::is_private_ploam_message(record.message_id()))
+                        .filter_map(super::olt::parse_upstream_ploam)
+                        .collect();
+                    #[cfg(feature = "device-hwtc")]
+                    let active: Vec<_> = session.active_onus().map(|onu| (onu.onu_id, onu.serial_number)).collect();
+                    #[cfg(not(feature = "device-hwtc"))]
+                    let (active, private_frames): (Vec<(u8, [u8; 8])>, Vec<PloamFrame>) = (Vec::new(), Vec::new());
                     let clean_poll = report.errors.is_empty();
                     // A response seen in the same batch as activation is not for a
                     // request issued by that registration's worker.
                     passwords.retain(|f| !newly_active.iter().any(|onu| onu.onu_id == f.onu_id));
                     let rx_drained = clean_poll
                         && report.ploams.len() + report.flagged_ploams < PLOAM_POLL_BUDGET;
-                    Ok((deactivated, newly_active, passwords, clean_poll, rx_drained))
+                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained))
                 });
 
                 match poll_result {
-                    Ok((deactivated, newly_active, passwords, clean_poll, rx_drained)) => {
+                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained)) => {
                         poll_failures = if clean_poll { 0 } else { poll_failures + 1 };
+                        #[cfg(not(feature = "device-hwtc"))]
+                        let _ = (active, private_frames);
                         for &id in &deactivated {
                             forget_status_port(id);
                             if let Ok(mut engine) = pon_engine_loop.lock() {
@@ -2626,6 +2646,47 @@ async fn run_async(platform: PlatformContext) {
                             }
                             let vendor_str = String::from_utf8_lossy(&vendor).into_owned();
                             services.start(onu.onu_id, vendor_str);
+                        }
+                        #[cfg(feature = "device-hwtc")]
+                        {
+                            // The registration epoch and service generation are independent.
+                            // Snapshot the epoch under the FSL lock, before taking states.
+                            let registrations = with_session(|session| {
+                                require_usable(session)?;
+                                Ok(active.iter().filter_map(|&(id, serial)| {
+                                    let onu = session.onu(id)?;
+                                    (onu.state == FslOnuState::Active && onu.serial_number == serial)
+                                        .then(|| Some((id, session.registration_epoch(id)?, session.first_service_generation(id)?)))?
+                                }).collect::<Vec<_>>())
+                            }).unwrap_or_default();
+                            let outgoing = {
+                                let mut states = services.states.lock().unwrap();
+                                private_ploam.sync_online(
+                                    &mut states,
+                                    active.iter().filter_map(|&(id, serial)| {
+                                        registrations
+                                            .iter()
+                                            .find(|(registered_id, _, _)| *registered_id == id)
+                                            .map(|&(_, epoch, first_gen)| {
+                                                (id, serial, first_gen, (serial, epoch))
+                                            })
+                                    }),
+                                    |a, b| a == b,
+                                    Instant::now(),
+                                );
+                                for frame in private_frames {
+                                    private_ploam.receive(&frame, &mut states, Instant::now());
+                                }
+                                private_ploam.drain_outgoing(Instant::now())
+                            };
+                            #[cfg(feature = "diagnostics")]
+                            recy_probe.poll(private_ploam.sessions_mut(), &services.states);
+                            for (id, (_, epoch), frame) in outgoing {
+                                if let Err(error) = send_ploam(&frame, Some(epoch)) {
+                                    private_ploam.mark_send_failed(id);
+                                    eprintln!("[-] ONU {id} private PLOAM send failed: {error}");
+                                }
+                            }
                         }
                         // Alarms, rediscoveries and displaced registrations above
                         // retire their mailboxes before any response is delivered.
@@ -2732,6 +2793,8 @@ async fn run_async(platform: PlatformContext) {
     }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "smartlink")]
+    crate::smartlink::service::stop_runtime();
     #[cfg(feature = "acs")]
     crate::acs::shutdown();
     if !restart && !crate::runtime::is_restart_shutdown() {

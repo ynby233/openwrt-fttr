@@ -4,6 +4,11 @@ pub mod cwmp;
 pub mod k155;
 pub mod service;
 pub mod v152;
+pub(crate) use k155::ploam::is_private_message_id as is_private_ploam_message;
+pub(crate) use k155::ploam::manager::PrivatePloamManager;
+pub(crate) use k155::ploam::PrivateInfo;
+#[cfg(all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2"))]
+pub(crate) use k155::ploam::Session as PrivatePloamSession;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -12,7 +17,7 @@ pub enum Profile {
     V152,
 }
 
-pub(super) fn profile(equipment: Option<&str>) -> Profile {
+pub fn profile(equipment: Option<&str>) -> Profile {
     match equipment {
         Some("K155-11") => Profile::K155,
         Some("V152") => Profile::V152,
