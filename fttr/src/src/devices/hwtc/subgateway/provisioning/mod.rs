@@ -1,12 +1,13 @@
-//! HWTC K155-11 SmartLink WLAN provisioning adapter (`Backend::Command`).
+//! HWTC sub-gateway SmartLink WLAN provisioning adapter (`Backend::Command`).
 //!
 //! Shares controller admission, authorization (`omci_auth::serial_epoch`),
 //! redacted ownership/pending transaction persistence, and post-commit readback
-//! semantics with `hl202-mqtt` and `openwrt-omci`, scoped to the verified
-//! SmartLink WLAN surface (`ItemKind::Ssid` -> instances `1..=4` on 2.4GHz and
+//! semantics with `hl202-mqtt` and `openwrt-omci`, using the SmartLink WLAN
+//! behavior verified on K155-11 (`ItemKind::Ssid` -> instances `1..=4` on 2.4GHz and
 //! `5..=8` on 5GHz, `WifiSecurity` modes `none` / `wpa-psk/wpa2-psk` / `wpa2-psk` /
 //! `wpa3-sae` / `wpa2-psk/wpa3-sae`, plus hidden SSID via `SetWlanAdvancedConfiguration`).
-//! Unverified modes, WAN/port-binding items, and missing readbacks fail closed.
+//! Other models require the same instance layout and parameter semantics. Unverified
+//! modes, WAN/port-binding items, and missing readbacks fail closed.
 
 mod plan;
 mod state;
@@ -127,7 +128,7 @@ pub(crate) fn run_with_rpc<R: SmartLinkRpc>(
             "wifi_lifecycle": {},
             "wifi_objects": wifi_objects_view(&owned.slots, owned.pending),
             "readback_verified": false,
-            "operation_error": "one or more items unsupported by K155 SmartLink",
+            "operation_error": "one or more items unsupported by HWTC SmartLink",
         }));
     }
 
@@ -223,7 +224,7 @@ pub(crate) fn run_with_rpc<R: SmartLinkRpc>(
             "write_only_tracked"
         };
         let reason = if all_keys_read {
-            "already converged on K155 SmartLink"
+            "already converged on HWTC SmartLink"
         } else {
             "readable SmartLink parameters match; write-only key tracked by local ownership HMAC"
         };
@@ -338,7 +339,7 @@ pub(crate) fn run_with_rpc<R: SmartLinkRpc>(
         "write_only_committed"
     };
     let item_reason = if all_keys_read {
-        "verified via K155 SmartLink readback"
+        "verified via HWTC SmartLink readback"
     } else {
         "readable SmartLink parameters match; key commit succeeded (write-only key not returned)"
     };
@@ -377,9 +378,7 @@ pub(crate) fn observe_with_rpc<R: SmartLinkRpc>(
     let path = state_path(device);
     let owned = load_ownership(&path).map_err(Failure::from)?;
     let Some(tx) = owned.pending_tx.as_ref() else {
-        return Err(Failure::from(
-            "no pending K155 SmartLink transaction to observe",
-        ));
+        return Err(Failure::from("no pending SmartLink transaction to observe"));
     };
     let mac_key = SecretMacKey::load_or_create().map_err(Failure::from)?;
     let mut seq = 1u32;
@@ -422,9 +421,7 @@ pub(crate) fn recover_with_rpc<R: SmartLinkRpc>(
     let path = state_path(device);
     let mut owned = load_ownership(&path).map_err(Failure::from)?;
     let Some(mut tx) = owned.pending_tx.clone() else {
-        return Err(Failure::from(
-            "no pending K155 SmartLink transaction to recover",
-        ));
+        return Err(Failure::from("no pending SmartLink transaction to recover"));
     };
     let mac_key = SecretMacKey::load_or_create().map_err(Failure::from)?;
     let mut seq = 1u32;
@@ -684,9 +681,12 @@ where
 
 pub(crate) async fn observe(device: &Device, _epoch: u64) -> Result<Value, Failure> {
     let device = device.clone();
-    run_bound_rpc(device.optical_sn.clone(), false, "observe", move |client, src, dst| {
-        observe_with_rpc(&device, src, dst, client)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        false,
+        "observe",
+        move |client, src, dst| observe_with_rpc(&device, src, dst, client),
+    )
     .await
 }
 
@@ -696,9 +696,12 @@ pub(crate) async fn recover_pending(
     _operation_id: u64,
     _epoch: u64,
 ) -> Result<Value, Failure> {
-    run_bound_rpc(device.optical_sn.clone(), true, "recovery", move |client, src, dst| {
-        recover_with_rpc(&device, apply, client, src, dst)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        true,
+        "recovery",
+        move |client, src, dst| recover_with_rpc(&device, apply, client, src, dst),
+    )
     .await
 }
 
@@ -710,9 +713,23 @@ pub(crate) async fn run(
     operation_id: u64,
     _epoch: u64,
 ) -> Result<Value, Failure> {
-    run_bound_rpc(device.optical_sn.clone(), true, "provisioning", move |client, src, dst| {
-        let gen = client.generation();
-        run_with_rpc(&device, &revision, apply, operation_id, gen, src, dst, client)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        true,
+        "provisioning",
+        move |client, src, dst| {
+            let gen = client.generation();
+            run_with_rpc(
+                &device,
+                &revision,
+                apply,
+                operation_id,
+                gen,
+                src,
+                dst,
+                client,
+            )
+        },
+    )
     .await
 }
