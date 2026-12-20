@@ -15,6 +15,9 @@ pub const CONTRACT: Contract = Contract {
         binding: Support::Unsupported,
     },
     requirements: OperationRequirements {
+        explicit_owned_wan: false,
+        exclusive_wan_parent: false,
+        parent_add_reuses_existing: false,
         disable_wan_before_write: false,
         settle_seconds: 0,
     },
