@@ -1,5 +1,5 @@
 //! Static AN4475-G2 / FSL hardware bring-up and GPON default register
-//! configuration sequences extracted from `fsl_core_fttr_chip.ko`.
+//! configuration sequences.
 //!
 //! These primitives implement the verified register, reset, PLL, SerDes APB,
 //! MAU, and RAM-init sequences behind bounded checkpoints and poll policies.

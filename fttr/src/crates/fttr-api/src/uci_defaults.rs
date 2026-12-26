@@ -76,6 +76,7 @@ defaults! {
         SOURCE: crate::CalibrationMode = crate::CalibrationMode::Auto; install,
     }
     optical("optical") {
+        FPGA_FIRMWARE_SOURCE: &str = "auto"; install,
         ENABLED: bool = true; install,
         DOWNSTREAM_TX_ENABLED: bool = true; install,
         FEC_ENABLED: bool = false; install,
@@ -144,6 +145,7 @@ defaults! {
         RADIO: &str = "5g"; install,
     }
     fiberhome { ONU_COUNT: u8 = 128, RX_SNAPSHOT: bool = false, }
+    pon_discovery { GSPON_SYMMETRIC_DISCOVERY_ENABLED: bool = true, }
     mqtt_bridge { ENABLED: bool = false, }
     acs_bridge { ENABLED: bool = false, MANAGEMENT_GATEWAY: bool = false, }
     smartlink { ENABLED: bool = false, INTERFACE: &str = "br-lan", CERT_DER: &str = "/etc/fttr/smartlink/leaf.der", CA_DER: &str = "/etc/fttr/smartlink/ca.der", KEY_DER: &str = "/etc/fttr/smartlink/key.der", ALLOW_EXPIRED_CERTS: bool = false, }

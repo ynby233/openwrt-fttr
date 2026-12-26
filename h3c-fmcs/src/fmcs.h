@@ -11,6 +11,7 @@
 #include <linux/ioctl.h>
 #include <linux/io.h>
 #include <linux/netdevice.h>
+#include <linux/netfilter.h>
 #include <linux/interrupt.h>
 #include <linux/cdev.h>
 #include <linux/wait.h>
@@ -22,7 +23,6 @@
 
 /* 
  * IOCTL Interface (Magic: 0xA5)
- * Discovered via reverse engineering of FmcsMciIoctl.
  */
 #define FMCS_IOC_MAGIC 0xA5
 
@@ -46,11 +46,6 @@ struct fmcs_ploam_msg {
 	__u32 len;
 };
 
-struct fmcs_carrier_req {
-	__u32 port;
-	__u32 carrier;
-};
-
 #define FMCS_IOC_WRITE_FPGA_REG  _IOW(FMCS_IOC_MAGIC, 0, struct fmcs_reg_op)
 #define FMCS_IOC_READ_FPGA_REG   _IOWR(FMCS_IOC_MAGIC, 1, struct fmcs_reg_op)
 #define FMCS_IOC_WRITE_BOSA_REG  _IOW(FMCS_IOC_MAGIC, 2, struct fmcs_bosa_op)
@@ -58,12 +53,40 @@ struct fmcs_carrier_req {
 #define FMCS_IOC_DEV_ATTR_MODIFY _IOW(FMCS_IOC_MAGIC, 4, struct fmcs_attr_op)
 #define FMCS_IOC_RECV_PLOAM      _IOR(FMCS_IOC_MAGIC, 5, struct fmcs_ploam_msg)
 #define FMCS_IOC_SEND_PACKET     _IOW(FMCS_IOC_MAGIC, 6, struct fmcs_ploam_msg)
-#define FMCS_IOC_SET_CARRIER     _IOW(FMCS_IOC_MAGIC, 7, struct fmcs_carrier_req)
+/* Command 7 (FMCS_IOC_SET_CARRIER) retired: fttrN ports are standard 802.1Q VLANs. */
 #define FMCS_IOC_GET_FPGA_STATUS _IOR(FMCS_IOC_MAGIC, 8, __u32)
 /* Local extension: addr=ONU-ID 0..15, val=0 (default) or 0x100+ID.
  * Exchanges the Ethernet OMCI channel; returns the previous val.
  */
 #define FMCS_IOC_OMCI_CHANNEL _IOWR(FMCS_IOC_MAGIC, 9, struct fmcs_reg_op)
+
+enum fmcs_fpga_source {
+	FMCS_FPGA_SOURCE_NONE    = 0,
+	FMCS_FPGA_SOURCE_FILE    = 1,
+	FMCS_FPGA_SOURCE_FACTORY = 2,
+};
+
+struct fmcs_fpga_stream_begin {
+	__u32 source; /* enum fmcs_fpga_source */
+};
+
+struct fmcs_fpga_stream_write {
+	__u64 data; /* userspace pointer */
+	__u32 len;  /* 1..=FMCS_FPGA_STREAM_MAX_WRITE */
+	__u32 pad;
+};
+
+struct fmcs_fpga_stream_finish {
+	__u8 sha256[32];
+};
+
+#define FMCS_FPGA_STREAM_BUF_SIZE  4096U
+#define FMCS_FPGA_STREAM_MAX_WRITE (64U * 1024U)
+
+#define FMCS_IOC_FPGA_BEGIN  _IOW(FMCS_IOC_MAGIC, 10, struct fmcs_fpga_stream_begin)
+#define FMCS_IOC_FPGA_WRITE  _IOW(FMCS_IOC_MAGIC, 11, struct fmcs_fpga_stream_write)
+#define FMCS_IOC_FPGA_FINISH _IOW(FMCS_IOC_MAGIC, 12, struct fmcs_fpga_stream_finish)
+#define FMCS_IOC_FPGA_ABORT  _IO(FMCS_IOC_MAGIC, 13)
 
 enum fmcs_fpga_status {
 	FMCS_FPGA_STATUS_NOT_STARTED = 0,
@@ -111,18 +134,6 @@ enum fmcs_fpga_status {
 #define FMCS_SPI_CMD_READ_REQ     0xA0
 #define FMCS_SPI_CMD_READ_RESP    0x50
 
-#define FMCS_MAX_FTTR_PORTS 16
-
-/* Number of downstream fttrX netdevs created at probe time. */
-#ifndef FMCS_ACTIVE_FTTR_PORTS
-#define FMCS_ACTIVE_FTTR_PORTS FMCS_MAX_FTTR_PORTS
-#endif
-#if FMCS_ACTIVE_FTTR_PORTS < 1 || FMCS_ACTIVE_FTTR_PORTS > FMCS_MAX_FTTR_PORTS
-#error "FMCS_ACTIVE_FTTR_PORTS must be between 1 and FMCS_MAX_FTTR_PORTS"
-#endif
-
-#define FMCS_FPGA_TRANSPORT_VID_BASE 0x100
-#define FMCS_PORT_TO_FPGA_VID(port)  ((u16)(FMCS_FPGA_TRANSPORT_VID_BASE + (port) - 1))
 #define FMCS_PLOAM_RX_DEPTH 64
 #define FMCS_PLOAM_RX_BUDGET 16
 
@@ -146,15 +157,14 @@ struct fmcs_priv {
 	struct cdev cdev;
 	struct class *class;
 
-	/* Virtual Net Devices */
+	/* Virtual Control Net Devices */
 	struct net_device *omci_dev;
 	u16 omci_channel[16];
 	struct net_device *ploam_dev;
-	struct net_device *fttr_devs[FMCS_MAX_FTTR_PORTS];
-	/* Published after all lower/upper links exist; protected by RTNL/RCU. */
+	/* Physical FTTR SerDes link (fttr0), protected by RTNL/RCU. */
 	struct net_device __rcu *fttr_lower;
+	struct nf_hook_ops fttr_nf_hook;
 	struct notifier_block fttr_netdev_nb;
-	struct fmcs_bridge_offload *bridge_offload;
 
 	/* Synchronization */
 	struct mutex lock;
@@ -167,9 +177,15 @@ struct fmcs_priv {
 	u64 rx_empty, rx_errors, rx_copy_faults, rx_budget_hits, rx_irqs;
 	u32 rx_last_events;
 
-	/* Asynchronous FPGA Bitstream Loader & Status */
-	struct work_struct fpga_work;
+	/* Streaming FPGA Bitstream Loader & Status */
 	atomic_t fpga_status;
+	atomic_t fpga_source;
+	u8 fpga_sha256[32];
+	bool fpga_sha256_valid;
+	struct file *fpga_stream_owner;
+	u8 *fpga_stream_buf;
+	u32 fpga_stream_source;
+	size_t fpga_stream_bytes;
 	int fpga_error;
 
 	/* Deferred PLOAM transmission */
@@ -187,13 +203,6 @@ int fmcs_spi_recv_ploam(struct fmcs_priv *priv, u8 *data, size_t *len);
 
 int fmcs_netdevs_init(struct fmcs_priv *priv);
 void fmcs_netdevs_exit(struct fmcs_priv *priv);
-int fmcs_fttr_set_carrier(struct fmcs_priv *priv, unsigned int port, bool carrier);
-int fmcs_bridge_init(struct fmcs_priv *priv);
-void fmcs_bridge_exit(struct fmcs_priv *priv);
-void fmcs_bridge_unbind(struct fmcs_priv *priv, struct net_device *lower);
-int fmcs_bridge_setup_tc(struct fmcs_priv *priv, enum tc_setup_type type, void *data);
-bool fmcs_bridge_port_enabled(struct fmcs_priv *priv, unsigned int port);
-bool fmcs_bridge_pair_enabled(struct fmcs_priv *priv, unsigned int src, unsigned int dst);
 void fmcs_rx_omci_frame(struct fmcs_priv *priv, const u8 *data, size_t len);
 void fmcs_rx_ploam_frame(struct fmcs_priv *priv, const u8 *data, size_t len);
 

@@ -35,36 +35,6 @@ pub fn configure_discovery_timing() -> io::Result<()> {
     Ok(())
 }
 
-// Full 288-byte verified calibration table from stock firmware (/h3c/bosa/modified_UX3326.bin).
-pub const DEFAULT_UX3326_CALIBRATION_DATA: [u8; 288] = [
-    0x02, 0x0e, 0x77, 0xc8, 0x14, 0x00, 0x3c, 0x02, 0x61, 0x00, 0x06, 0x22, 0x22, 0x1f, 0x40, 0x00,
-    0x00, 0x00, 0x00, 0xab, 0xa8, 0x88, 0x40, 0xae, 0x00, 0xf8, 0x86, 0x85, 0x78, 0x00, 0x00, 0x00,
-    0x00, 0x01, 0x36, 0x0f, 0x00, 0x00, 0x00, 0x55, 0x00, 0x18, 0x00, 0x04, 0x35, 0x85, 0x4b, 0xc0,
-    0x88, 0x80, 0x11, 0x80, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x1b, 0xe6, 0x10, 0x00, 0x9f, 0x34, 0x03, 0xb6, 0x04, 0x00, 0x00, 0x00, 0x05, 0x7b, 0x04, 0x00,
-    0x01, 0x51, 0x00, 0xe3, 0x01, 0x00, 0x00, 0x01, 0x1c, 0xcc, 0x10, 0x00, 0x97, 0x91, 0x00, 0x23,
-    0x01, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7,
-    0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7,
-    0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe7, 0x00, 0xe8, 0x00, 0xe8, 0x00, 0xe9, 0x00, 0xe9,
-    0x00, 0xe9, 0x00, 0xea, 0x00, 0xeb, 0x00, 0xec, 0x00, 0xec, 0x00, 0xec, 0x00, 0xec, 0x00, 0xed,
-    0x00, 0xed, 0x00, 0xef, 0x00, 0xef, 0x00, 0xef, 0x00, 0xf0, 0x00, 0xf2, 0x00, 0xf2, 0x00, 0xf3,
-    0x00, 0xf5, 0x00, 0xf8, 0x00, 0xfb, 0x00, 0xfc, 0x00, 0xfe, 0x01, 0x01, 0x01, 0x04, 0x01, 0x07,
-    0x01, 0x08, 0x01, 0x0a, 0x01, 0x0d, 0x01, 0x0f, 0x01, 0x12, 0x01, 0x14, 0x01, 0x15, 0x01, 0x18,
-    0x01, 0x1a, 0x01, 0x1d, 0x01, 0x1e, 0x01, 0x1f, 0x01, 0x21, 0x01, 0x24, 0x01, 0x26, 0x01, 0x28,
-    0x01, 0x28, 0x01, 0x2b, 0x01, 0x2d, 0x01, 0x30, 0x01, 0x32, 0x01, 0x33, 0x01, 0x35, 0x01, 0x38,
-    0x01, 0x3a, 0x01, 0x3b, 0x01, 0x3c, 0x01, 0x3f, 0x01, 0x41, 0x01, 0x44, 0x01, 0x46, 0x01, 0x47,
-    0x01, 0x49, 0x01, 0x4a, 0x01, 0x4b, 0x01, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
-// Default 56-byte calibration table for Semtech UX3326 BOSA optical transceiver initialization.
-pub const DEFAULT_UX3326_CALIBRATION_TABLE: [u8; 56] = [
-    0x02, 0x0e, 0x77, 0xc8, 0x14, 0x00, 0x3c, 0x02, 0x61, 0x00, 0x06, 0x22, 0x22, 0x1f, 0x40, 0x00,
-    0x00, 0x00, 0x00, 0xab, 0xa8, 0x88, 0x40, 0xae, 0x00, 0xf8, 0x86, 0x85, 0x78, 0x00, 0x00, 0x00,
-    0x00, 0x01, 0x36, 0x0f, 0x00, 0x00, 0x00, 0x55, 0x00, 0x18, 0x00, 0x04, 0x35, 0x85, 0x4b, 0xc0,
-    0x88, 0x80, 0x11, 0x80, 0x24, 0x80, 0x00, 0x00,
-];
-
 #[repr(C)]
 struct RegOp {
     addr: u32,
@@ -921,48 +891,15 @@ pub fn recv_ploam_msg() -> io::Result<RawPloamMsg> {
     }
 }
 
-#[repr(C)]
-pub struct CarrierReq {
-    pub port: u32,
-    pub carrier: u32,
-}
-
-const IOC_SET_CARRIER: u64 = 0x4008A507;
-
-/// Set carrier for a protocol ONU-ID, translating to the driver's 1-based port ABI.
-pub fn set_fttr_carrier(onu_id: u32, carrier: bool) -> io::Result<()> {
-    let limit = super::active_resources().onu_ids.len() as u32;
-    if onu_id >= limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ONU ID must be 0..{}", limit.saturating_sub(1)),
-        ));
-    }
-    let port = onu_id + 1;
-    #[cfg(unix)]
-    {
-        let file = mci_file()?;
-
-        let mut req = CarrierReq {
-            port,
-            carrier: if carrier { 1 } else { 0 },
-        };
-
-        let ret = unsafe { ioctl(file.as_raw_fd(), IOC_SET_CARRIER, &mut req as *mut _) };
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (port, carrier);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    fn synthetic_calibration() -> [u8; 288] {
+        let mut bytes = [0; 288];
+        for offset in [0x40, 0x42, 0x46, 0x48, 0x4c, 0x4e, 0x52, 0x54, 0x58, 0x5a] {
+            bytes[offset..offset + 2].copy_from_slice(&256u16.to_be_bytes());
+        }
+        bytes
+    }
     #[test]
     fn gpon_control_bits_are_independent_and_preserve_other_bits() {
         use std::cell::Cell;
@@ -1054,83 +991,55 @@ mod tests {
     }
 
     #[test]
-    fn test_calibration_data_matches_stock_table() {
-        assert_eq!(
-            &DEFAULT_UX3326_CALIBRATION_DATA[..56],
-            &DEFAULT_UX3326_CALIBRATION_TABLE[..],
-            "initialization registers must match stock table"
-        );
+    fn test_calibration_rejects_short_data() {
+        assert!(BosaCalibration::from_bytes(&[0; 56]).is_none());
     }
 
     #[test]
     fn test_bosa_calibration_from_bytes() {
-        let cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA)
+        let cal = BosaCalibration::from_bytes(&synthetic_calibration())
             .expect("calibration table parsing failed");
-        assert_eq!(cal.temp_primary, (7142, 4096, -24780));
-        assert_eq!(cal.voltage, (950, 1024, 0));
-        assert_eq!(cal.bias, (1403, 1024, 337));
-        assert_eq!(cal.tx_power, (227, 256, 1));
-        assert_eq!(cal.temp_alt, (7372, 4096, -26735));
-        assert_eq!(cal.temp_threshold, 35);
+        assert_eq!(cal.temp_primary, (256, 256, 0));
+        assert_eq!(cal.voltage, (256, 256, 0));
     }
 
     #[test]
     fn test_calc_temperature() {
-        let cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA).unwrap();
-        // Live hardware sample: 0x5980 = 22912 -> ~59.26 C
-        let temp = calc_temperature(0x5980, &cal);
-        assert!((temp - 59.26).abs() < 0.1, "expected ~59.26 C, got {temp}");
-
-        // Low temperature branch: raw = 0x3000 = 12288
-        // Primary: (12288 * 7142 / 4096 - 24780) / 256 = (21426 - 24780) / 256 = -13.1 C <= 35
-        // Alt: (12288 * 7372 / 4096 - 26735) / 256 = (22116 - 26735) / 256 = -18.04 C
-        let temp_low = calc_temperature(0x3000, &cal);
-        assert!(temp_low <= 35.0);
-        assert!((temp_low - (-18.04)).abs() < 0.2);
+        let cal = BosaCalibration::from_bytes(&synthetic_calibration()).unwrap();
+        assert_eq!(calc_temperature(256, &cal), 1.0);
     }
 
     #[test]
     fn test_calc_voltage() {
-        let cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA).unwrap();
-        // Live hardware sample: 0x8880 = 34944 -> ~3.24 V
-        let volt = calc_voltage(0x8880, &cal);
-        assert!((volt - 3.24).abs() < 0.05, "expected ~3.24 V, got {volt}");
+        let cal = BosaCalibration::from_bytes(&synthetic_calibration()).unwrap();
+        assert!((calc_voltage(256, &cal) - 0.0256).abs() < 1e-6);
     }
 
     #[test]
     fn test_calc_bias() {
-        let cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA).unwrap();
-        // Live hardware sample: 0x1F00 = 7936 -> ~22.42 mA
-        let bias = calc_bias(0x1F00, &cal);
-        assert!((bias - 22.42).abs() < 0.1, "expected ~22.42 mA, got {bias}");
+        let cal = BosaCalibration::from_bytes(&synthetic_calibration()).unwrap();
+        assert!((calc_bias(256, &cal) - 0.512).abs() < 1e-6);
     }
 
     #[test]
     fn test_calc_tx_power() {
-        let cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA).unwrap();
-        // Live hardware sample: 0x2440 = 9280
-        let p = calc_tx_power(0x2440, &cal);
-        assert!(p.is_some());
-
-        // Zero raw -> non-positive or very low
-        let zero = calc_tx_power(0, &cal);
-        assert!(zero.is_some());
+        let cal = BosaCalibration::from_bytes(&synthetic_calibration()).unwrap();
+        assert_eq!(calc_tx_power(10000, &cal), Some(0.0));
+        assert_eq!(calc_tx_power(0, &cal), None);
     }
 
     #[test]
     fn telemetry_preserves_fractional_quotients_and_rejects_invalid_coefficients() {
-        let mut cal = BosaCalibration::from_bytes(&DEFAULT_UX3326_CALIBRATION_DATA).unwrap();
-        assert_eq!(calc_temperature(0x5980, &cal), 59.26001);
-        assert_eq!(calc_voltage(0x8881, &cal), 3.2419677);
-        assert_eq!(calc_bias(0x1f01, &cal), 22.42324);
-        assert!((calc_tx_power(0x2441, &cal).unwrap() - -0.8456657).abs() < 0.000001);
+        let mut cal = BosaCalibration::from_bytes(&synthetic_calibration()).unwrap();
+        cal.voltage = (1, 2, 0);
+        assert!((calc_voltage(1, &cal) - 0.00005).abs() < 1e-8);
         cal.voltage.1 = 0;
         assert!(!calc_voltage(1, &cal).is_finite());
         cal.tx_power.1 = 0;
         assert!(calc_tx_power(0x2441, &cal).is_none());
         cal.temp_primary = (u16::MAX, 1, 0);
         assert!(!calc_temperature(u16::MAX, &cal).is_finite());
-        let mut bytes = DEFAULT_UX3326_CALIBRATION_DATA;
+        let mut bytes = synthetic_calibration();
         bytes[0x5e..0x60].copy_from_slice(&u16::MAX.to_be_bytes());
         let cal = BosaCalibration::from_bytes(&bytes).unwrap();
         assert_eq!(cal.temp_threshold, u16::MAX);

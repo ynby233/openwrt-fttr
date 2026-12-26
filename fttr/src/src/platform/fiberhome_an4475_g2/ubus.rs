@@ -70,6 +70,15 @@ impl Handlers {
     fn get_platform_info(&self, _: EmptyRequest) -> Result<PlatformInfoReply, i32> {
         Ok(self.optics.platform.info())
     }
+    fn get_fpga_firmware(&self, _: EmptyRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn select_fpga_firmware(&self, _: FpgaFirmwareSelectRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn apply_fpga_firmware(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        Err(4)
+    }
     fn fpga_diagnostic(&self, _: FpgaDiagnosticRequest) -> Result<FpgaDiagnosticReply, i32> {
         Ok(FpgaDiagnosticReply::Error {
             error: "FPGA diagnostic unsupported on AN4475-G2".into(),
@@ -158,12 +167,7 @@ impl Handlers {
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
     fn onu_reboot(&self, request: OnuRebootRequest) -> Result<JobStartReply, i32> {
-        let command = crate::controller::onu_reboot::Command {
-            onu_id: request.onu_id,
-            serial: request.serial,
-            generation: request.generation,
-        };
-        crate::controller::onu_reboot::start_ubus(command, &self.services, &self.jobs)
+        ubus_common::onu_reboot(request, &self.services, &self.jobs)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()
@@ -320,6 +324,18 @@ impl Handlers {
         request: SubGatewaySmartLinkRequest,
     ) -> Result<JobStartReply, i32> {
         ubus_common::subgateway_smartlink_query(&self.jobs, request)
+    }
+    fn subgateway_remote_access(
+        &self,
+        request: SubGatewayRemoteAccessRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_remote_access(&self.jobs, request)
+    }
+    fn subgateway_web_password(
+        &self,
+        request: SubGatewayWebPasswordRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_web_password(&self.jobs, request)
     }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(CalibrationInfoReply::Native(super::calibration::info()))

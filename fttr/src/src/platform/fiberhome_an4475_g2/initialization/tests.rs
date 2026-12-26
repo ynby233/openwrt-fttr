@@ -114,7 +114,7 @@ impl Bus for FakeChip {
 }
 
 #[test]
-fn efuse_transform_matches_decompiled_formula_for_all_bytes() {
+fn efuse_transform_matches_bitwise_formula_for_all_bytes() {
     for raw in 0..=255u8 {
         let b0 = ((raw >> 2) ^ raw ^ (raw >> 7) ^ (raw >> 1)) & 1;
         let b1 = ((raw >> 2) ^ (raw >> 1) ^ (raw >> 3)) & 1;

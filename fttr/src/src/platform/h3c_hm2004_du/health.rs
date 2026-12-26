@@ -1,5 +1,4 @@
 //! Bounded OMCI GET diagnostic. The optional OMCC trial restores register settings on exit.
-use super::fmcs as bosa;
 use super::omci::fmcs::{decode_envelope, PacketSocket};
 use crate::controller::health_policy as policy;
 use crate::platform::{
@@ -26,7 +25,7 @@ struct CarrierLease {
 }
 impl Drop for CarrierLease {
     fn drop(&mut self) {
-        let restore = || bosa::set_fttr_carrier(self.id as u32, self.previous);
+        let restore = || super::vport::set_port_up(self.id, self.previous);
         let result = if self.previous {
             crate::omci_auth::admit(self.id, restore)
         } else {
@@ -174,7 +173,7 @@ fn run(
     }
     // The watch owns readiness: begin closed and reopen only on fresh evidence.
     let _watch_carrier = if watch {
-        bosa::set_fttr_carrier(id as u32, false)?;
+        super::vport::set_port_up(id, false)?;
         Some(CarrierLease {
             id,
             previous: false,
@@ -357,11 +356,13 @@ fn run(
         }
         if let Some(request) = requests.and_then(|requests| requests.try_recv().ok()) {
             match request {
-                #[cfg(feature = "platform-fiberhome-an4475-g2")]
                 super::inventory::WorkerRequest::Reboot(request) => {
-                    let _ = request.reply.send(
-                        serde_json::json!({"status":"not_sent", "error":"unsupported platform"}),
-                    );
+                    let cancel = cancellation
+                        .clone()
+                        .unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false)));
+                    if crate::controller::onu_reboot::handle_worker(platform, request, cancel) {
+                        next_get = resume_after_omci(&mut last_get, &mut watchdog_start, false);
+                    }
                 }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
                     let _ = request.reply.send(Err(io::Error::other(
@@ -525,13 +526,10 @@ fn run(
                     && carrier_lease.is_none()
                 {
                     let previous = !watch
-                        && std::fs::read_to_string(format!(
-                            "/sys/class/net/{}/carrier",
-                            platform.resources().interface(id).unwrap_or("unmapped")
-                        ))?
-                        .trim()
-                            == "1";
-                    crate::omci_auth::admit(id, || bosa::set_fttr_carrier(id as u32, true))?;
+                        && super::vport::is_port_up(
+                            platform.resources().interface(id).unwrap_or("unmapped"),
+                        )?;
+                    crate::omci_auth::admit(id, || super::vport::set_port_up(id, true))?;
                     carrier_lease = Some(CarrierLease { id, previous });
                     println!("VERIFIED_LINK_ENABLED OMCI_GET=true GEM_RX={} watch={watch}; management/Wi-Fi requires separate verification", last_data.is_some());
                 }

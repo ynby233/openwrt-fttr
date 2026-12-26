@@ -464,6 +464,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             return Err("fiberhome rx_snapshot must be 0 or 1".into());
         }
     }
+    crate::startup_config::parse_pon_discovery(view)?;
     if all.iter().filter(|(_, s)| s.kind == "management").count() > 1 {
         return Err("only one management network allowed".into());
     }
@@ -518,11 +519,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 | "dns_redirect_rule"
                 | "omci_auth"
                 | "fiberhome"
+                | "pon_discovery"
         ) {
             return Err(format!("unsupported section: {}", s.kind));
         }
         let allowed: &[&str] = match s.kind.as_str() {
             "fiberhome" => &["onu_count", "rx_snapshot"],
+            "pon_discovery" => &["gspon_symmetric_discovery_enabled"],
             "mqtt_bridge" => &["enabled"],
             "acs_bridge" => &["enabled", "management_gateway"],
             "smartlink" => &[
@@ -554,7 +557,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "auth_ploam_password_hex",
                 "schema_version",
             ],
-            "optical" => &["enabled", "downstream_tx_enabled", "fec_enabled"],
+            "optical" => &[
+                "enabled",
+                "downstream_tx_enabled",
+                "fec_enabled",
+                "fpga_firmware_source",
+                "fpga_ciphertext",
+            ],
             "calibration" => &["source"],
             "device" => &[
                 "auth_mode",
@@ -1021,7 +1030,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     for (id, s) in &all {
         if !matches!(
             s.kind.as_str(),
-            "optical" | "calibration" | "fiberhome" | "downstream"
+            "optical" | "calibration" | "fiberhome" | "downstream" | "pon_discovery"
         ) {
             let mut business = s.clone();
             if business.kind == "device" {
@@ -1194,6 +1203,26 @@ mod tests {
             "option rx_snapshot 'invalid'",
             "list rx_snapshot '1'",
             "option rx_snapshot '0'\n option rx_snapshot '1'",
+        ] {
+            assert!(super::compile(&format!("{base} {option}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn gspon_startup_option_does_not_change_business_revision() {
+        let base = "config pon_discovery 'pon_discovery'\n";
+        let legacy = super::compile("").unwrap();
+        for value in ["0", "1"] {
+            let updated = super::compile(&format!(
+                "{base} option gspon_symmetric_discovery_enabled '{value}'\n"
+            ))
+            .unwrap();
+            assert_eq!(updated.revision, legacy.revision);
+            assert_eq!(updated.business_revision(), legacy.business_revision());
+        }
+        for option in [
+            "option gspon_symmetric_discovery_enabled ''",
+            "list gspon_symmetric_discovery_enabled '1'",
         ] {
             assert!(super::compile(&format!("{base} {option}\n")).is_err());
         }
@@ -1413,9 +1442,21 @@ mod tests {
             "config optical 'optical'\n list enabled '1'",
             "config optical 'optical'\nconfig optical 'optical'",
             "config optical 'optical'\n option unknown '1'",
+            "config optical 'optical'\n option fpga_firmware_source 'invalid'",
+            "config optical 'optical'\n list fpga_firmware_source 'auto'",
+            "config optical 'optical'\n list fpga_ciphertext 'AAAA'",
         ] {
             assert!(super::compile(text).is_err(), "{text}");
         }
+        for source in ["auto", "file", "factory"] {
+            assert!(super::compile(&format!(
+                "config optical 'optical'\n option fpga_firmware_source '{source}'"
+            ))
+            .is_ok());
+        }
+        assert!(
+            super::compile("config optical 'optical'\n option fpga_ciphertext 'AAAA'\n").is_ok()
+        );
     }
 
     #[test]
@@ -1493,7 +1534,7 @@ mod tests {
             super::compile("config optical 'optical'\n option fec_enabled '0'\n").unwrap();
         let enabled = super::compile("config optical 'optical'\n option fec_enabled '1'\n option downstream_tx_enabled '0'\n").unwrap();
         assert_eq!(disabled.revision, enabled.revision);
-        for source in ["auto", "factory", "firmware", "builtin"] {
+        for source in ["auto", "factory", "firmware"] {
             let selected = super::compile(&format!(
                 "config calibration 'calibration'\n option source '{source}'\n"
             ))

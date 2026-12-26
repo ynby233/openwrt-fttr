@@ -68,6 +68,15 @@ impl Handlers {
         Ok(self.optics.platform.info())
     }
 
+    fn get_fpga_firmware(&self, _: EmptyRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn select_fpga_firmware(&self, _: FpgaFirmwareSelectRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn apply_fpga_firmware(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        Err(4)
+    }
     fn fpga_diagnostic(&self, request: FpgaDiagnosticRequest) -> Result<FpgaDiagnosticReply, i32> {
         match runtime::fpga_diagnostic_snapshot(
             &request,
@@ -176,11 +185,8 @@ impl Handlers {
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
 
-    fn onu_reboot(&self, _: OnuRebootRequest) -> Result<JobStartReply, i32> {
-        serde_json::from_value(fttr_jobs::error(
-            "OMCI reboot is unsupported on this platform",
-        ))
-        .map_err(|_| UBUS_ERROR_INTERNAL)
+    fn onu_reboot(&self, request: OnuRebootRequest) -> Result<JobStartReply, i32> {
+        ubus_common::onu_reboot(request, &self.services, &self.jobs)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()
@@ -319,6 +325,18 @@ impl Handlers {
         request: SubGatewaySmartLinkRequest,
     ) -> Result<JobStartReply, i32> {
         ubus_common::subgateway_smartlink_query(&self.jobs, request)
+    }
+    fn subgateway_remote_access(
+        &self,
+        request: SubGatewayRemoteAccessRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_remote_access(&self.jobs, request)
+    }
+    fn subgateway_web_password(
+        &self,
+        request: SubGatewayWebPasswordRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_web_password(&self.jobs, request)
     }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(CalibrationInfoReply::Native(super::optical::info()))

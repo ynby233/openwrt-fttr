@@ -22,11 +22,9 @@ use crate::{
         openwrt::network,
     },
     pon_engine::{
+        discovery::SymmetricDiscovery,
         omci::{session::OmciTransport, wire::BaselineFrame},
-        ploam::{
-            PloamFrame, PLOAM_EXTENDED_BURST_LENGTH, PLOAM_UPSTREAM_OVERHEAD,
-            PLOAM_UPSTREAM_PASSWORD,
-        },
+        ploam::{PloamFrame, PLOAM_UPSTREAM_PASSWORD},
         PonEngine,
     },
 };
@@ -50,25 +48,9 @@ const NNI_INTERFACE: &str = "fttr0";
 const SERIAL_NUMBER_ONU_MSG_ID: u8 = 1;
 const PLOAM_MSG_DYING_GASP: u8 = 3;
 const PLOAM_POLL_BUDGET: usize = 16;
-const GPON_SYM_BROADCAST_ONU_ID: u8 = 0xFE;
-const GPON_SYM_DISCOVERY_REPEATS: usize = 3;
-
-/// Builds the `Upstream_Overhead` and `Extended_Burst_Length` pair for `GPON_SYM` (`0xFE`) ONUs.
-/// Values match `GPON_OVERHEAD_2P5_CFG@0x21b` and `GPON_EXTEND_BURST_2P5_CFG@0x21e`.
-fn gpon_sym_discovery_frames() -> [PloamFrame; 2] {
-    [
-        PloamFrame::new(
-            GPON_SYM_BROADCAST_ONU_ID,
-            PLOAM_UPSTREAM_OVERHEAD,
-            [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00],
-        ),
-        PloamFrame::new(
-            GPON_SYM_BROADCAST_ONU_ID,
-            PLOAM_EXTENDED_BURST_LENGTH,
-            [80, 80, 0, 0, 0, 0, 0, 0, 0, 0],
-        ),
-    ]
-}
+// Match GPON_OVERHEAD_2P5_CFG@0x21b and GPON_EXTEND_BURST_2P5_CFG@0x21e.
+const GSPON_OVERHEAD: [u8; 10] = [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00];
+const GSPON_EXTENDED_BURST: [u8; 10] = [80, 80, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn cleanup_retired_onu(session: &mut FslOltSession<Device>, id: u8) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
@@ -1097,6 +1079,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
 fn initialize_hardware(
     engine: &Mutex<PonEngine>,
     stopping: &AtomicBool,
+    symmetric_discovery: bool,
 ) -> io::Result<OpticalState> {
     let pin_result = match engine.lock() {
         Ok(mut engine) => {
@@ -1145,6 +1128,7 @@ fn initialize_hardware(
             set_gem_wmci_aes(session.fsl_mut(), entry.gem_id, false, false)?;
         }
         session.fsl_mut().set_downstream(false, false)?;
+        session.set_symmetric_discovery(symmetric_discovery)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         super::calibration::apply_factory(|| calibration_checkpoint(stopping, deadline))?;
         let desired = crate::optical::load_enabled().unwrap_or(false);
@@ -1631,68 +1615,12 @@ fn data_path(
         offload: Default::default(),
         measurements,
     };
-    collect_direction_offload(
+    crate::platform::openwrt::ppe_config::collect_direction_offload(
         &mut status,
         Path::new("/sys/module/airoha_eth/parameters/fttr_offload_directions"),
         Path::new("/sys/kernel/debug/ppe/config"),
     );
     status
-}
-
-fn collect_direction_offload(
-    status: &mut fttr_api::DataPathStatus,
-    directions_path: &Path,
-    ppe_path: &Path,
-) {
-    let directions = fs::read_to_string(directions_path)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u8>().ok())
-        .filter(|mask| *mask <= 7);
-    let engine = fs::read_to_string(ppe_path)
-        .ok()
-        .and_then(|raw| crate::platform::openwrt::ppe_config::parse_ppe_engine_config(&raw));
-    let attached = engine.map(|cfg| cfg.attached);
-    status.offload.routed_enabled = directions.map(|mask| mask & 3 != 0);
-    status.offload.bridge_enabled = directions.map(|mask| mask & 4 != 0);
-    status.offload.enabled = directions.map(|mask| mask != 0);
-    status.offload.engine_attached = attached;
-    status.offload.engine_path = engine.and_then(|cfg| cfg.path);
-    for (field, value, path) in [
-        (
-            "offload_routed_enabled",
-            status.offload.routed_enabled,
-            directions_path,
-        ),
-        (
-            "offload_bridge_enabled",
-            status.offload.bridge_enabled,
-            directions_path,
-        ),
-        ("offload_engine_attached", attached, ppe_path),
-    ] {
-        let evidence = match value {
-            Some(value) => fttr_api::MeasurementEvidence::observed(
-                path.display().to_string(),
-                "boolean",
-                value.to_string(),
-            ),
-            None => fttr_api::MeasurementEvidence::unavailable(
-                path.display().to_string(),
-                "boolean",
-                "unreadable_or_invalid_offload_state",
-            ),
-        };
-        status.measurements.insert(field.into(), evidence);
-    }
-    status.offload.forwarding_verified = None;
-    status.measurements.insert(
-        "offload_forwarding_proof".into(),
-        fttr_api::MeasurementEvidence::unavailable(
-            "per-flow PPE hardware hit evidence",
-            "forwarding_proof",
-            "not_verified; direction_gate_and_engine_attachment_do_not_prove_per_onu_hardware_forwarding",
-        ),
-    );
 }
 
 fn ipc_handler(
@@ -1780,15 +1708,7 @@ fn ipc_handler(
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("OMCI_REBOOT ") {
-            let response =
-                match serde_json::from_str::<crate::controller::onu_reboot::Command>(request) {
-                    Ok(command) => {
-                        crate::controller::onu_reboot::dispatch(command, &services, &stream)
-                    }
-                    Err(error) => {
-                        serde_json::json!({"status":"not_sent", "error":error.to_string()})
-                    }
-                };
+            let response = crate::controller::onu_reboot::handle_ipc(request, &services, &stream);
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("OMCI_MAILBOX ") {
@@ -2072,7 +1992,6 @@ async fn run_async(platform: PlatformContext) {
     let hardware_ready = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
     network::start(
-        network::PortActivation::OpticalGate,
         super::active_resources(),
         super::vport::is_downstream_port,
         hardware_ready.clone(),
@@ -2142,7 +2061,8 @@ async fn run_async(platform: PlatformContext) {
             // burning procd's finite respawn budget; persistent failure escalates
             // through the fault channel so procd creates a fresh process.
             const INIT_ATTEMPTS: u32 = 3;
-            let mut initial = initialize_hardware(&pon_engine_loop, &stopping_loop);
+            let gspon_enabled = crate::startup_config::get().gspon_symmetric_discovery_enabled;
+            let mut initial = initialize_hardware(&pon_engine_loop, &stopping_loop, gspon_enabled);
             for attempt in 1..INIT_ATTEMPTS {
                 if !init_should_retry(&initial, stopping_loop.load(Ordering::Acquire)) {
                     break;
@@ -2154,7 +2074,7 @@ async fn run_async(platform: PlatformContext) {
                     );
                 }
                 init_retry_backoff(attempt, &stopping_loop);
-                initial = initialize_hardware(&pon_engine_loop, &stopping_loop);
+                initial = initialize_hardware(&pon_engine_loop, &stopping_loop, gspon_enabled);
             }
             let permanent_fault =
                 init_fault_message(&initial, stopping_loop.load(Ordering::Acquire));
@@ -2200,7 +2120,9 @@ async fn run_async(platform: PlatformContext) {
             // Periodic GPON_SYM (0xFE) Upstream_Overhead + Extended_Burst_Length
             // broadcast: AN4475 hardware BMP only sends 0xFF overhead, which ZTE
             // MODE_GPON_SYN (0x4000) ONUs drop in O2/O3.
-            let mut next_sym_discovery_broadcast = Instant::now();
+            let mut symmetric_discovery = gspon_enabled.then(|| {
+                SymmetricDiscovery::new(Instant::now(), GSPON_OVERHEAD, GSPON_EXTENDED_BURST)
+            });
             let mut sym_discovery_broadcasts = 0usize;
             while permanent_fault.is_none() && !stopping_loop.load(Ordering::Acquire) {
                 let mut fault = match with_session(|session| Ok(session_fault(session))) {
@@ -2291,15 +2213,9 @@ async fn run_async(platform: PlatformContext) {
                     continue;
                 }
 
-                if Instant::now() >= next_sym_discovery_broadcast {
-                    next_sym_discovery_broadcast = Instant::now() + Duration::from_secs(2);
-                    for frame in gpon_sym_discovery_frames() {
-                        for _ in 0..GPON_SYM_DISCOVERY_REPEATS {
-                            if send_ploam(&frame, None).is_ok() {
-                                sym_discovery_broadcasts += 1;
-                            }
-                        }
-                    }
+                if let Some(discovery) = symmetric_discovery.as_mut() {
+                    sym_discovery_broadcasts += discovery
+                        .announce_due(Instant::now(), |frame| send_ploam(frame, None).is_ok());
                 }
 
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
@@ -2875,22 +2791,5 @@ mod init_recovery_tests {
             .contains("lost the TX bit"),
             true
         );
-    }
-
-    #[test]
-    fn gpon_sym_discovery_frames_use_0xfe_and_stock_2p5_overhead() {
-        let [overhead, ext_burst] = gpon_sym_discovery_frames();
-        assert_eq!(overhead.onu_id, 0xFE);
-        assert_eq!(overhead.message_id, PLOAM_UPSTREAM_OVERHEAD);
-        assert_eq!(
-            overhead.payload,
-            [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00]
-        );
-        // Must keep bit6 (0x40) clear, matching G7715V5 and passing zteGponPonMngOverheadMsg via onuId=0xFE.
-        assert_eq!(overhead.payload[7] & 0x40, 0);
-
-        assert_eq!(ext_burst.onu_id, 0xFE);
-        assert_eq!(ext_burst.message_id, PLOAM_EXTENDED_BURST_LENGTH);
-        assert_eq!(ext_burst.payload, [80, 80, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

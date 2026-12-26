@@ -1,12 +1,21 @@
 # OpenWrt FTTR
 
-包含 H3C HM2004-DU、FiberHome AN4475-G2/G1A 与 Tianyi TYFZA1 FTTR 驱动和用户态控制器的 OpenWrt feed。
-源码仓库：<https://github.com/LazuliKao/openwrt-fttr>
+
+> [!IMPORTANT]
+> 1. **项目用途（Intended Use）**
+>   本项目旨在支持技术学习、研究及合法拥有或获授权使用的设备之间的互操作性，不构成商业使用授权或合规保证。
+>
+>2. **无担保与第三方权利（No Warranty & Third-Party Rights）**
+>   在适用法律允许的范围内，本项目按“原样”（AS IS）提供，不附带任何明示或暗示的担保，包括适销性、特定用途适用性及不侵犯第三方权利的担保。Apache-2.0 的专利许可依其条款适用于贡献者可授予且因其贡献而必然受到侵犯的专利权利要求，不涵盖其他第三方专利。使用者应自行评估其用途涉及的专利、软件及其他权利，并获取必要授权；责任限制以适用许可证和法律为准。
+>
+>3. **商标与关联关系（Trademarks & Affiliations）**
+>   H3C、FiberHome、Tianyi、Huawei、ZTE、CMIOT、Airoha、Realtek 等名称及型号属于其各自权利人。本项目为独立开源项目，提及这些名称仅用于识别设备或说明兼容性，与相关权利人无任何关联。
+> 4. **硬件与安全风险（Hardware & Safety）**
+>    刷写非官方固件、修改光模块校准参数或不当接入网络可能导致设备损坏、激光安全风险或网络故障。本项目仅适用于用户自有局域网环境，严禁用于干扰或未经授权接入运营商公网以及搭建商业服务，一切操作风险由使用者自行承担。
 
 ## 仓库结构
 
 - `h3c-fmcs/`：内核驱动、FPGA 初始化、PLOAM/OMCI/GEM 通道及驱动测试。
-- `h3c-fmcs-firmware/`：H3C HM2004-DU Micro-OLT FPGA 固件包（`FTTR_TOP.sbit`）。
 - `fiberhome-fsl/`：FiberHome AN4475-G2 FSL 内核驱动，经独占 SPI 通道提供有界收发（FSL 协议与光控策略在 `fttr/` 用户态实现）。
 - `tyfza1-cane-fpga/`：Tianyi TYFZA1 Cane 2.5G FTTR FPGA 内核驱动（MDIO Clause-22 寄存器透传、DW-SPI0 bitstream 加载、GPIO reset/状态控制、nvmem 校表回读），依赖 `TARGET_rtl9617c`；GPON/SerDes/光控策略全部在 `fttr/` 用户态实现。
 - `fttr/`：Rust FTTR 控制器 `fttrd`、CLI 工具 `fttrctl`、多厂商设备适配与可裁剪 ACS（用户态源码位于 `fttr/src/src/`）。
@@ -37,6 +46,8 @@ make package/feeds/fttr/openwrt-fttr/compile V=s
 
 默认配置随目标平台自动选择：`TARGET_rtl9617c` 默认选 TYFZA1；`TARGET_airoha_an7581` 按设备 profile（`TARGET_DEVICE_*` 符号）在 H3C 与 FiberHome 之间二选一。三个后端由 `choice` 互斥，`make menuconfig` 中表现为一个 `=y`、其余 `=n`：
 
+HM2004-DU 运行时需要自行合法获取 FPGA 固件，并将其放置于设备的 `/lib/firmware/FTTR_TOP.sbit`；本仓库不提供该固件。
+
 ``` sh
 # TYFZA1 目标（rtl9617c）
 CONFIG_FTTR_PLATFORM_H3C_HM2004_DU=n
@@ -65,7 +76,7 @@ make package/luci-app-fttr/compile V=s
 
 - **HM2004-DU**：使用 [AN75XX-factory](https://github.com/qwe-qaq/AN75XX-factory) 从原厂备份导入后导出 1MB `factory` 分区刷入，或导出校准数据后在本插件校准页上传应用。
 - **AN4475-G2**：使用 [AN75XX-factory](https://github.com/qwe-qaq/AN75XX-factory) 从原厂备份导入后导出 2MB `factory` 分区刷入。
-- **TYFZA1**：校表来自 DTS nvmem cell `bosa_olt_calibration`（`ubi_factory+0x4800`），用户态按 XOR 校验格式自动加载；支持 `UX3326S` / `GN25L99` / `TSO40201` 三种 BOSA 芯片。校表缺失时回退到内置 UX3326S 默认表（强制 `reg 0x04 = 0`）。
+- **TYFZA1**：校表来自 DTS nvmem cell `bosa_olt_calibration`（`ubi_factory+0x4800`），用户态按 XOR 校验格式自动加载；支持 `UX3326S` / `GN25L99` / `TSO40201` 三种 BOSA 芯片。校表缺失时报告错误，不使用内置默认表。
 
 ---
 

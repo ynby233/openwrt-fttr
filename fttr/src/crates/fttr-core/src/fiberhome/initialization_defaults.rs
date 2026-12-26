@@ -1,5 +1,5 @@
 //! Static GPON MAC, GDBA, BMP, NNI, ToD, and default GEM configuration
-//! sequences extracted from `fslstack_gpon_reg_config`.
+//! sequences.
 
 use super::{
     gdba_scene::{GDBA_B_ALL_CFG, GDBA_WORK_CFG},

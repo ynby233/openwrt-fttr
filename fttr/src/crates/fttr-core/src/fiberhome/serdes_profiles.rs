@@ -1,4 +1,4 @@
-// Static SerDes APB initialization profiles extracted from the FSL driver.
+// Static SerDes APB initialization profiles.
 
 pub const PON_SERDES_2P5G_WRITES: [(u16, u8); 502] = [
     (0x0400, 0x00), // [0]

@@ -245,6 +245,9 @@ macro_rules! fttr_methods {
             GET_CAPABILITIES, get_capabilities, getCapabilities, EmptyRequest, Capabilities, Read, Always, [];
             GET_PLATFORM_INFO, get_platform_info, getPlatformInfo, EmptyRequest, PlatformInfoReply, Read, Always, [];
             FPGA_DIAGNOSTIC, fpga_diagnostic, fpgaDiagnostic, FpgaDiagnosticRequest, FpgaDiagnosticReply, Read, Always, [onu_id];
+            GET_FPGA_FIRMWARE, get_fpga_firmware, getFpgaFirmware, EmptyRequest, FpgaFirmwareReply, Read, Always, [];
+            SELECT_FPGA_FIRMWARE, select_fpga_firmware, selectFpgaFirmware, FpgaFirmwareSelectRequest, FpgaFirmwareReply, Write, Always, [source];
+            APPLY_FPGA_FIRMWARE, apply_fpga_firmware, applyFpgaFirmware, EmptyRequest, JobStartReply, Write, Always, [];
             OPTICAL_STATUS, optical_status, opticalStatus, EmptyRequest, OpticalReply, Read, Always, [];
             OPTICAL_SET, optical_set, opticalSet, OpticalSettings, OpticalReply, Write, Always, [enabled, downstream_tx_enabled, fec_enabled];
             GET_STATUS, get_status, getStatus, EmptyRequest, StatusReply, Read, Always, [];
@@ -271,6 +274,8 @@ macro_rules! fttr_methods {
             HL202_EXEC_START, hl202_exec_start, hl202ExecStart, HlExecRequest, JobStartReply, Write, Hl202, [target, script, timeout_seconds];
             SUBGATEWAY_LIST, subgateway_list, subgatewayList, EmptyRequest, SubGatewayListReply, Read, Always, [];
             SUBGATEWAY_SMARTLINK_QUERY, subgateway_smartlink_query, subgatewaySmartlinkQuery, SubGatewaySmartLinkRequest, JobStartReply, Write, Always, [optical_sn];
+            SUBGATEWAY_REMOTE_ACCESS, subgateway_remote_access, subgatewayRemoteAccess, SubGatewayRemoteAccessRequest, JobStartReply, Write, Always, [optical_sn, generation, service, enable, source_ipv4];
+            SUBGATEWAY_WEB_PASSWORD, subgateway_web_password, subgatewayWebPassword, SubGatewayWebPasswordRequest, JobStartReply, Write, Always, [optical_sn, generation, password];
             JOB_RESULT, job_result, jobResult, JobRequest, JobChunkReply, Read, Always, [job, chunk];
             GET_CALIBRATION, get_calibration, getCalibration, EmptyRequest, CalibrationInfoReply, Read, Always, [];
             SELECT_CALIBRATION, select_calibration, selectCalibration, CalibrationSelectRequest, CalibrationInfoReply, Write, Always, [source];

@@ -12,12 +12,49 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Merge clean changes and verify ancestry
+      - name: Mirror upstream source and retain local automation
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          sha=$(gh api repos/LazuliKao/openwrt-fttr/git/ref/heads/main --jq .object.sha)
-          gh api "repos/$GITHUB_REPOSITORY/merges" -X POST -f base=main -f head="$sha" --silent
-          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .behind_by)" = 0
-          echo "Synced $sha" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json, os, subprocess
+          repo = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/'
+          def api(path, payload=None, method='POST'):
+              args = ['gh', 'api', repo + path]
+              if payload is not None:
+                  args += ['-X', method, '--input', '-']
+              return json.loads(subprocess.check_output(args, input=json.dumps(payload), text=True))
+
+          def entries(rev):
+              data = api('git/trees/' + rev)
+              if data['truncated']:
+                  raise SystemExit('Incomplete tree')
+              return {x['path']: x for x in data['tree']}
+
+          def source(rev):
+              root = entries(rev)
+              github = root.pop('.github', None)
+              if github:
+                  for key, item in entries(github['sha']).items():
+                      if key != 'workflows':
+                          root['.github/' + key] = item
+              return {k: (v['mode'], v['sha']) for k,v in root.items()}
+
+          old = api('git/ref/heads/main')['object']['sha']
+          up = subprocess.check_output(['gh', 'api', 'repos/LazuliKao/openwrt-fttr/git/ref/heads/main', '--jq', '.object.sha'], text=True).strip()
+          delta = api('compare/' + up + '...' + old)
+          if not delta['behind_by']:
+              print('Already synced', up)
+              raise SystemExit(0)
+          if source(old) != source(delta['merge_base_commit']['sha']):
+              raise SystemExit('Local changes outside workflows, review before merging')
+          workflow = entries(entries(old)['.github']['sha'])['workflows']['sha']
+          change = dict(path='.github/workflows', type='tree', mode='040000', sha=workflow)
+          base = api('git/commits/' + up)['tree']['sha']
+          tree = api('git/trees', dict(base_tree=base, tree=[change]))['sha']
+          if source(tree) != source(up):
+              raise SystemExit('Source tree mismatch')
+          new = api('git/commits', dict(tree=tree, parents=[old,up], message='Sync FTTR ' + up[:12]))
+          api('git/refs/heads/main', dict(sha=new['sha'], force=False), 'PATCH')
+          print('Synced', up)
+          PY

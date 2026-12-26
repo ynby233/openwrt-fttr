@@ -21,6 +21,7 @@ pub enum JobPhase {
     Starting,
     Upload,
     Tables,
+    Smartlink,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +84,9 @@ pub enum JobChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional))]
         progress: Option<JobProgress>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        snapshot: Option<crate::SubGatewaySmartLinkSnapshot>,
     },
     Ready {
         status: ReadyStatus,
@@ -120,7 +124,6 @@ pub enum NpuSetReply {
 pub enum CalibrationSource {
     Factory,
     Firmware,
-    Builtin,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,7 +133,6 @@ pub enum CalibrationMode {
     Auto,
     Factory,
     Firmware,
-    Builtin,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,7 +149,6 @@ pub struct CalibrationVersion {
     pub raw_sha256: String,
     pub effective_sha256: String,
     pub size: u32,
-    pub supplemented: bool,
     pub temperature_compensation_enabled: bool,
 }
 

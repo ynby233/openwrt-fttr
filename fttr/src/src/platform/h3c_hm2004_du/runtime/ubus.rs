@@ -57,6 +57,98 @@ struct Handlers {
 }
 
 impl Handlers {
+    fn get_fpga_firmware(&self, _: EmptyRequest) -> Result<FpgaFirmwareReply, i32> {
+        let configured_source =
+            crate::optical::load_fpga_firmware_source().map_err(|_| UBUS_ERROR_INTERNAL)?;
+        let active = super::active_fpga_firmware();
+        let availability = fttr_core::h3c_firmware_source::inspect_availability();
+        let factory_available = availability.factory_available();
+        let file_available = availability.file_available();
+        let (selected_source, selected_path, active_sha256) = match active.active {
+            Some((fttr_core::h3c_firmware_source::Source::File, path, sha256)) => {
+                (Some(FpgaFirmwareSource::File), Some(path), sha256)
+            }
+            Some((fttr_core::h3c_firmware_source::Source::Factory, path, sha256)) => {
+                (Some(FpgaFirmwareSource::Factory), Some(path), sha256)
+            }
+            None => (None, None, fttr_core::h3c_firmware::get_fpga_sha256()),
+        };
+        let (candidate_sha256, candidate_error) = match availability.resolve(configured_source) {
+            Ok(candidate) => (Some(candidate.sha256), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Ok(FpgaFirmwareReply::Info {
+            info: FpgaFirmwareInfo {
+                configured_source,
+                selected_source,
+                selected_path,
+                active_sha256,
+                candidate_sha256,
+                factory_available,
+                file_available,
+                fpga_status: fttr_core::h3c_firmware::get_fpga_status_with(
+                    fttr_core::h3c_fmcs::read_fpga_reg,
+                )
+                .to_string(),
+                error: active.error.or(candidate_error),
+            },
+        })
+    }
+    fn select_fpga_firmware(
+        &self,
+        request: FpgaFirmwareSelectRequest,
+    ) -> Result<FpgaFirmwareReply, i32> {
+        match fttr_core::h3c_firmware_source::inspect(request.source) {
+            Err(error) => Ok(FpgaFirmwareReply::Error {
+                error: CommandError {
+                    error: error.to_string(),
+                },
+            }),
+            Ok(_) => {
+                crate::optical::save_fpga_firmware_source(request.source)
+                    .map_err(|_| UBUS_ERROR_INTERNAL)?;
+                self.get_fpga_firmware(EmptyRequest {})
+            }
+        }
+    }
+    fn apply_fpga_firmware(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        let optics = self.optics.clone();
+        response(self.jobs.start("fpga_firmware", move || {
+            let status = || {
+                fttr_core::h3c_firmware::get_fpga_status_with(fttr_core::h3c_fmcs::read_fpga_reg)
+                    .to_string()
+            };
+            let result = match optical(&optics, OpticalCommand::ApplyFpgaFirmware) {
+                Ok(reply) if reply.status == ReplyStatus::Success => FpgaFirmwareApplied {
+                    success: true,
+                    status: status(),
+                    error: None,
+                },
+                Ok(reply) => {
+                    let error = reply
+                        .error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "FPGA firmware apply failed".into());
+                    super::record_fpga_firmware_error(error.clone());
+                    FpgaFirmwareApplied {
+                        success: false,
+                        status: status(),
+                        error: Some(error),
+                    }
+                }
+                Err(code) => {
+                    let error = format!("Optical owner request failed (ubus error {code})");
+                    super::record_fpga_firmware_error(error.clone());
+                    FpgaFirmwareApplied {
+                        success: false,
+                        status: status(),
+                        error: Some(error),
+                    }
+                }
+            };
+            serde_json::to_value(result).expect("FPGA firmware result is JSON serializable")
+        }))
+    }
     fn fpga_diagnostic(&self, request: FpgaDiagnosticRequest) -> Result<FpgaDiagnosticReply, i32> {
         Ok(
             match super::fpga_diagnostic_snapshot(
@@ -240,6 +332,18 @@ impl Handlers {
     ) -> Result<JobStartReply, i32> {
         ubus_common::subgateway_smartlink_query(&self.jobs, request)
     }
+    fn subgateway_remote_access(
+        &self,
+        request: SubGatewayRemoteAccessRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_remote_access(&self.jobs, request)
+    }
+    fn subgateway_web_password(
+        &self,
+        request: SubGatewayWebPasswordRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_web_password(&self.jobs, request)
+    }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(match super::calibration::get() {
             Ok(info) => CalibrationInfoReply::Info(info),
@@ -382,11 +486,8 @@ impl Handlers {
         serde_json::from_str(&crate::provisioning::control(&payload.to_string()))
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
-    fn onu_reboot(&self, _: OnuRebootRequest) -> Result<JobStartReply, i32> {
-        serde_json::from_value(fttr_jobs::error(
-            "OMCI reboot is unsupported on this platform",
-        ))
-        .map_err(|_| UBUS_ERROR_INTERNAL)
+    fn onu_reboot(&self, request: OnuRebootRequest) -> Result<JobStartReply, i32> {
+        ubus_common::onu_reboot(request, &self.services, &self.jobs)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()
