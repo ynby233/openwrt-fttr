@@ -18,7 +18,11 @@ use crate::{
     },
     ipc::{self, SubDevice},
     platform::{
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{
+            AllocPreparation, BusinessTransaction, BusinessTxState, EpochOmccGuard,
+            GrantFloorEffect, OmccSessionGuard,
+        },
+        context::{ChannelGuard, PlatformContext},
         openwrt::network,
     },
     pon_engine::{
@@ -174,10 +178,7 @@ pub(super) fn checked_epoch<B: Bus>(
     id: u8,
     expected: Option<u64>,
 ) -> io::Result<u64> {
-    session
-        .registration_epoch(id)
-        .filter(|&current| expected.is_none_or(|epoch| epoch == current))
-        .ok_or_else(registration_mismatch)
+    crate::platform::slot_epoch::validate_epoch(session.registration_epoch(id), expected)
 }
 
 pub(super) fn open_epoch(id: u8, expected: Option<u64>) -> io::Result<u64> {
@@ -409,14 +410,31 @@ mod omci_response_tests {
     }
 }
 
-pub(crate) struct FslManagementLease {
+pub(crate) fn open_omcc_session(
     onu_id: u8,
-    epoch: u64,
-    disarmed: bool,
-    business_modified: bool,
+    epoch: Option<u64>,
+) -> io::Result<Box<dyn OmccSessionGuard>> {
+    if usize::from(onu_id) >= super::active_resources().onu_ids.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ONU-ID out of AN4475-G2 range",
+        ));
+    }
+    open_epoch(onu_id, epoch)?;
+    Ok(Box::new(EpochOmccGuard))
 }
 
-impl FslManagementLease {
+/// AN4475-G2 business provisioning transaction backed by the shared [`BusinessTxState`].
+///
+/// Separates G.984.3 §9.2.3.10 `Assign_Alloc-ID (0x0A)` preparation (before OMCI ME 262
+/// binding) from GDBA + GEM forwarding activation on `commit()`.
+pub(crate) struct FslBusinessTransaction {
+    onu_id: u8,
+    epoch: u64,
+    state: BusinessTxState,
+}
+
+impl FslBusinessTransaction {
     pub(crate) fn open(onu_id: u8, epoch: Option<u64>) -> io::Result<Self> {
         if usize::from(onu_id) >= super::active_resources().onu_ids.len() {
             return Err(io::Error::new(
@@ -424,27 +442,13 @@ impl FslManagementLease {
                 "ONU-ID out of AN4475-G2 range",
             ));
         }
+        let active_epoch = open_epoch(onu_id, epoch)?;
         Ok(Self {
             onu_id,
-            epoch: open_epoch(onu_id, epoch)?,
-            disarmed: false,
-            business_modified: false,
+            epoch: active_epoch,
+            state: BusinessTxState::new(),
         })
     }
-}
-
-fn commit_business(
-    modified: &mut bool,
-    disarmed: &mut bool,
-    configure: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    if !*modified {
-        // A failed configure can still have partially changed hardware.
-        *modified = true;
-        configure()?;
-    }
-    *disarmed = true;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -459,30 +463,28 @@ mod commit_tests {
             lock_before(&lock, Some(Instant::now() + Duration::from_millis(10))).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
-
-    #[test]
-    fn failed_business_commit_keeps_partial_configuration_armed_for_cleanup() {
-        let (mut modified, mut disarmed) = (false, false);
-        let error = commit_business(&mut modified, &mut disarmed, || {
-            Err(io::Error::other("injected write failure"))
-        });
-        assert!(error.is_err());
-        assert!(modified);
-        assert!(!disarmed);
-    }
-
-    #[test]
-    fn already_configured_business_commits_without_reconfiguration() {
-        let (mut modified, mut disarmed) = (true, false);
-        commit_business(&mut modified, &mut disarmed, || {
-            panic!("unexpected reconfiguration")
-        })
-        .unwrap();
-        assert!(disarmed);
-    }
 }
 
-fn configure_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>) -> io::Result<()> {
+fn prepare_business_alloc_ploam(onu_id: u8, epoch: u64) -> io::Result<AllocPreparation> {
+    let res = super::active_resources().onu(onu_id)?;
+    with_session(|session| {
+        require_usable(session)?;
+        checked_epoch(session, onu_id, Some(epoch))?;
+        // Match fslstack_gpon_config_alloc_id (G.984.3 §9.2.3.10): send Assign_Alloc-ID
+        // PLOAM (0x0A) and settle 5 ms before OMCI ME 262 binding and GDBA grants.
+        let frame = assign_alloc_id_ploam(onu_id, res.alloc_id, true, 0)?;
+        for _ in 0..session.config().ploam_repeat {
+            session.send_ploam(&frame, &mut |delay| {
+                thread::sleep(delay);
+                Ok(())
+            })?;
+        }
+        thread::sleep(Duration::from_millis(5));
+        Ok(AllocPreparation::SoftwarePloamSent)
+    })
+}
+
+fn enable_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>) -> io::Result<()> {
     let res = super::active_resources().onu(onu_id)?;
     with_session(|session| {
         require_usable(session)?;
@@ -500,18 +502,7 @@ fn configure_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>)
             onu.rate == OnuUpstreamRate::Rate2p5G,
             floor_bytes.map(u32::from),
         )?;
-        // Match fslstack_gpon_config_alloc_id: send Assign_Alloc-ID PLOAM and allow
-        // 5 ms before enabling GDBA grants; granting an unassigned Alloc-ID causes LOSi/LOFi.
-        let frame = assign_alloc_id_ploam(onu_id, res.alloc_id, true, 0)?;
-        for _ in 0..session.config().ploam_repeat {
-            session.send_ploam(&frame, &mut |delay| {
-                thread::sleep(delay);
-                Ok(())
-            })?;
-        }
-        thread::sleep(Duration::from_millis(5));
-        session.configure_tcont_alloc(&alloc)?;
-        configure_gem_port(session.fsl_mut(), onu.onu_index, 0, res.gem_id, true)?;
+        session.commit_business_datapath(&alloc, res.gem_id)?;
         println!(
             "[+] FSL business datapath enabled for ONU {onu_id}: gem={:#x} alloc={:#x} tcont={tcont} fixed_bw={} max_bw={} alloc_type={}",
             res.gem_id, res.alloc_id, alloc.fixed_bw, alloc.max_bw, alloc.alloc_type
@@ -520,34 +511,42 @@ fn configure_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>)
     })
 }
 
-impl ManagementLease for FslManagementLease {
-    fn set_business_grant_floor(&mut self, bytes: u16) -> io::Result<()> {
-        // Mark before touching hardware so partial configuration is cleaned up.
-        // A read-only management lease must not revoke persistent business.
-        self.business_modified = true;
-        if bytes == 0 {
-            revoke_business_for_epoch(self.onu_id, Some(self.epoch))
-        } else {
-            configure_business_datapath(self.onu_id, self.epoch, Some(bytes))
+impl BusinessTransaction for FslBusinessTransaction {
+    fn prepare_business_alloc(&mut self) -> io::Result<AllocPreparation> {
+        let onu_id = self.onu_id;
+        let epoch = self.epoch;
+        self.state
+            .prepare_once(|| prepare_business_alloc_ploam(onu_id, epoch))
+    }
+
+    fn configure_grant_floors(
+        &mut self,
+        _management: Option<u16>,
+        business: Option<u16>,
+    ) -> io::Result<GrantFloorEffect> {
+        open_epoch(self.onu_id, Some(self.epoch))?;
+        if business == Some(0) {
+            revoke_business_for_epoch(self.onu_id, Some(self.epoch))?;
+            self.state.mark_rolled_back();
+            return Ok(GrantFloorEffect::Applied {
+                management: None,
+                business: Some(0),
+            });
         }
-    }
-
-    fn set_management_grant_floor(&mut self, _bytes: u16) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn disarm(&mut self) -> io::Result<()> {
-        commit_business(&mut self.business_modified, &mut self.disarmed, || {
-            configure_business_datapath(self.onu_id, self.epoch, None)
+        self.state.set_requested_floors(None, business);
+        Ok(GrantFloorEffect::Applied {
+            management: None,
+            business,
         })
     }
-}
 
-impl Drop for FslManagementLease {
-    fn drop(&mut self) {
-        if self.business_modified && !self.disarmed {
-            let _ = revoke_business_for_epoch(self.onu_id, Some(self.epoch));
-        }
+    fn commit(&mut self) -> io::Result<()> {
+        self.prepare_business_alloc()?;
+        let onu_id = self.onu_id;
+        let epoch = self.epoch;
+        let business_floor = self.state.business_floor();
+        self.state
+            .commit_once(|| enable_business_datapath(onu_id, epoch, business_floor))
     }
 }
 
@@ -2219,6 +2218,7 @@ async fn run_async(platform: PlatformContext) {
                 }
 
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
+                let reboot_pending = services.reboot_pending(Instant::now());
                 let poll_result = with_session(|session| {
                     require_usable(session)?;
                     let report = session.poll_once(PLOAM_POLL_BUDGET, 16, &mut |delay| {
@@ -2289,6 +2289,18 @@ async fn run_async(platform: PlatformContext) {
                         println!("[*] FSL offline alarm ({reason}) for ONU {onu_id} -> deactivating");
                         if session.retire_onu(onu_id) {
                             deactivated.push(onu_id);
+                        }
+                    }
+                    for onu_id in &reboot_pending {
+                        if session
+                            .onu(*onu_id)
+                            .is_some_and(|onu| onu.state == FslOnuState::Active)
+                            && session.retire_onu(*onu_id)
+                        {
+                            println!(
+                                "[*] FSL ONU {onu_id} reboot acknowledged -> deactivating immediately"
+                            );
+                            deactivated.push(*onu_id);
                         }
                     }
 
@@ -2408,9 +2420,9 @@ async fn run_async(platform: PlatformContext) {
                                 }
                                 Ok(None) if record.frame[2] == PLOAM_MSG_ASSIGN_ALLOC_ID => {
                                     println!(
-                                        "[*] FSL Assign_Alloc-ID ACK onu_id={:?} enable={} seq={}",
+                                        "[*] FSL Assign_Alloc-ID ACK onu_id={:?} alloc_type={:#04x} seq={}",
                                         record.onu_id(),
-                                        record.frame[5],
+                                        record.frame[7],
                                         u16::from_be_bytes([record.frame[8], record.frame[9]])
                                     );
                                 }

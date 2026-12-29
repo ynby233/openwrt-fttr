@@ -146,6 +146,10 @@ impl Handlers {
         )
     }
 
+    fn scan_topology_clients(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        ubus_common::scan_topology_clients(&self.jobs)
+    }
+
     fn get_device_mac_hints(
         &self,
         request: DeviceMacHintsRequest,
@@ -340,6 +344,15 @@ impl Handlers {
     }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(CalibrationInfoReply::Native(super::optical::info()))
+    }
+    fn get_temperature_compensation(
+        &self,
+        _: EmptyRequest,
+    ) -> Result<TemperatureCompensationReply, i32> {
+        Ok(TemperatureCompensationReply {
+            supported: false,
+            status: None,
+        })
     }
 
     fn select_calibration(&self, _: CalibrationSelectRequest) -> Result<CalibrationInfoReply, i32> {

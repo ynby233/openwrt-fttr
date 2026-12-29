@@ -1,7 +1,8 @@
 //! Platform operation contract and the single implementation registration point.
 use super::{
     adapter::{PlatformDescriptor, PlatformId},
-    context::{ChannelGuard, ManagementLease, PlatformContext},
+    business_tx::{BusinessTransaction, OmccSessionGuard},
+    context::{ChannelGuard, PlatformContext},
     openwrt::wake::Wake,
     resources::Resources,
     runtime::SelectionError,
@@ -44,7 +45,17 @@ pub(crate) trait PlatformBackend: Debug + Sync {
         Ok(None)
     }
     fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>>;
-    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>>;
+    /// Opens management access for `epoch`, ensuring any platform-specific OMCC
+    /// grants are ready even before the ONU model is known.
+    /// Must NEVER send business `0x0A` PLOAM, write business DBA grant floors,
+    /// or revoke persistent business forwarding on open or drop.
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>>;
+    /// Opens a business provisioning transaction bound to `epoch`.
+    fn begin_business(
+        &self,
+        id: u8,
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>>;
     fn channel(&self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>>;
     fn exchange_channel(&self, id: u8, channel: u16) -> io::Result<u16>;
     fn send_ploam(&self, frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()>;
@@ -67,6 +78,7 @@ pub(crate) trait PlatformBackend: Debug + Sync {
         _vendor: [u8; 4],
         _requests: &Receiver<WorkerRequest>,
         _wake: Arc<Wake>,
+        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
         Err(unsupported("evidence monitor"))
     }
@@ -76,6 +88,7 @@ pub(crate) fn resolve(id: PlatformId) -> Result<&'static dyn PlatformBackend, Se
     if !super::runtime::is_compiled(id) {
         return Err(SelectionError::PlatformNotCompiled(id));
     }
+    #[allow(unreachable_patterns)]
     match id {
         #[cfg(feature = "platform-h3c-hm2004-du")]
         PlatformId::H3cHm2004Du => Ok(&super::h3c_hm2004_du::Hm2004Du),

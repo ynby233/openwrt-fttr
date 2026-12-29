@@ -7,8 +7,7 @@ use std::io;
 
 pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io::Result<()> {
     let entity = 0x200u16;
-    create_verified(session, 272, 1, &me::gal(), &[1])?;
-    create_verified(session, 45, entity, &me::bridge_profile(), &[1, 2, 3])?;
+    me::ensure_bridge_profiles_verified(session, 1, entity)?;
     assign_tcont(session, 0x8000, alloc)
         .inspect_err(|error| eprintln!("HWTC_TCONT_ASSIGN_FAILED instance=8000: {error}"))?;
     // Stable instances survive ONU-ID changes; queue 8000 belongs to T-CONT 8000.
@@ -72,37 +71,14 @@ pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io:
             continue;
         }
         let association = if tp == 11 { 10 } else { 2 };
-        create_verified(
+        if let Some(me::EvtoOutcome::PreservedExisting { .. }) = me::evto::ensure_transparent_evto(
             session,
-            171,
             instance,
-            &me::evto(association, pointer),
-            &[1, 7],
-        )?;
-        session.set_attributes(171, instance, &[(5, V::number(1))])?;
-        verify(session, 171, instance, 0x0800, &[1])?;
-        let before = session.get_table(171, instance, 0x0400)?;
-        if before.is_empty() {
-            let mut expected = Vec::new();
-            for (outer, inner) in [
-                (0xf8000000u32, 0xf8000000u32),
-                (0xf8000000, 0xe8000000),
-                (0xe8000000, 0xe8000000),
-            ] {
-                let row: Vec<u8> = [outer, inner, 0x000f0000, 0x000f0000]
-                    .into_iter()
-                    .flat_map(u32::to_be_bytes)
-                    .collect();
-                session.set_attributes(171, instance, &[(6, V::octets(&row))])?;
-                expected.extend(row);
-            }
-            if session.get_table(171, instance, 0x0400)? != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HWTC EVTO readback differs",
-                ));
-            }
-        } else {
+            association,
+            pointer,
+            me::ProfileProtection::Exact,
+            Some(me::EvtoTablePolicy::PreserveExisting),
+        )? {
             println!("HWTC_EXISTING_EVTO_PRESERVED instance={instance:04x}");
         }
     }

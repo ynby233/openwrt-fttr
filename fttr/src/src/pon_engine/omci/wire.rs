@@ -1,9 +1,17 @@
 use super::error::invalid;
 use std::io;
 
-/// OMCI-001: baseline header/body offsets, independent of the transport envelope.
+/// ITU-T G.988 §11.1 / §11.2.1 Baseline OMCI message set (`DeviceId = 0x0A`, 48 bytes):
+/// - Bytes `0..2`: Transaction correlation identifier (TCI, bit 15 = priority)
+/// - Byte `2`: Message type (`DB=0 | AR | AK | MT[4:0]`)
+/// - Byte `3`: Device identifier (`0x0A` = Baseline message set; Extended `0x0B` requires capability negotiation)
+/// - Bytes `4..8`: Message identifier (`class_id: u16`, `instance_id: u16`)
+/// - Bytes `8..40`: 32-byte message contents
+/// - Bytes `40..44`: Baseline OMCI trailer (`0x00, 0x00, 0x00, 0x28` = 40-byte length)
+/// - Bytes `44..48`: ITU-T G.988 §11.2.1 / IEEE 802.3 CRC-32 (`0x04C11DB7`) over bytes `0..44`
+///
+/// Reference: ITU-T G.988 (11/2022) + Amd.2 (05/2025) §11.1–§11.2;
 /// <https://github.com/opencord/omci-lib-go/blob/v2.2.4/omci.go#L228-L289>
-/// GPON CRC is the deployed legacy integrity profile, not upstream's AES MIC.
 #[derive(Debug, Clone, Copy)]
 pub struct BaselineFrame {
     pub transaction_id: u16,
@@ -29,11 +37,21 @@ impl BaselineFrame {
         }
     }
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() != 48 || bytes[3] != 0x0a {
+        if bytes.len() != 48 {
             return Err(invalid("unsupported baseline length/device"));
         }
-        if bytes[40..44] != [0, 0, 0, 0x28] || bytes[44..48] != crc32(&bytes[..44]).to_be_bytes() {
+        if bytes[44..48] != crc32(&bytes[..44]).to_be_bytes() {
             return Err(invalid("invalid GPON OMCI trailer/CRC"));
+        }
+        Self::from_hardware_crc_bytes(&bytes[..44])
+    }
+    /// Decode the baseline PDU after the transport hardware checked and stripped its CRC.
+    pub(crate) fn from_hardware_crc_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != 44 || bytes[3] != 0x0a {
+            return Err(invalid("unsupported baseline length/device"));
+        }
+        if bytes[40..44] != [0, 0, 0, 0x28] {
+            return Err(invalid("invalid GPON OMCI trailer length"));
         }
         if u16::from_be_bytes([bytes[0], bytes[1]]) == 0 && bytes[2] & 0x60 != 0 {
             return Err(invalid("zero transaction ID for request/response"));
@@ -47,7 +65,14 @@ impl BaselineFrame {
         ))
     }
     pub fn to_bytes(&self) -> [u8; 48] {
+        let pdu = self.to_hardware_crc_bytes();
         let mut bytes = [0; 48];
+        bytes[..44].copy_from_slice(&pdu);
+        bytes[44..].copy_from_slice(&crc32(&pdu).to_be_bytes());
+        bytes
+    }
+    pub(crate) fn to_hardware_crc_bytes(&self) -> [u8; 44] {
+        let mut bytes = [0; 44];
         bytes[..2].copy_from_slice(&self.transaction_id.to_be_bytes());
         bytes[2] = self.message_type;
         bytes[3] = 0x0a;
@@ -55,8 +80,6 @@ impl BaselineFrame {
         bytes[6..8].copy_from_slice(&self.instance_id.to_be_bytes());
         bytes[8..40].copy_from_slice(&self.payload);
         bytes[43] = 0x28;
-        let crc = crc32(&bytes[..44]);
-        bytes[44..].copy_from_slice(&crc.to_be_bytes());
         bytes
     }
     pub fn answers(&self, request: &Self) -> bool {

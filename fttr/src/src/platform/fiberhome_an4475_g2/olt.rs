@@ -16,7 +16,7 @@ use super::{
     gdba::{
         configure_alloc, configure_ds_active_pending_slot, read_b_all_set_thd,
         read_eight_times_dba_granularity, read_onu_fec_bitmap, recalculate_b_all_bandwidth,
-        set_na_num, GdbaAllocConfig, GdbaGapConfig,
+        set_na_num, BusinessDatapathSnapshot, GdbaAllocConfig, GdbaGapConfig,
     },
     initialization::{
         self,
@@ -368,6 +368,46 @@ impl<B: Bus> FslOltSession<B> {
         set_na_num(&mut self.mgmt.fsl, self.active_na_tconts.len() as u16)
     }
 
+    /// Commit GDBA and GEM together, restoring the exact affected entries on
+    /// failure, including a previous working configuration for this slot.
+    pub(super) fn commit_business_datapath(
+        &mut self,
+        alloc: &GdbaAllocConfig,
+        gem: u16,
+    ) -> io::Result<()> {
+        self.require_initialized()?;
+        self.require_allocation_allowed()?;
+        let pending_initialized = self.gdba_pending_initialized;
+        let was_na = self.active_na_tconts.contains(&alloc.tcont);
+        let snapshot = BusinessDatapathSnapshot::capture(
+            &mut self.mgmt.fsl,
+            self.config.init.gdba_scene,
+            alloc,
+            gem,
+        )?;
+        let result = self
+            .configure_tcont_alloc(alloc)
+            .and_then(|()| configure_gem_port(&mut self.mgmt.fsl, alloc.onu_index, 0, gem, true));
+        if let Err(error) = result {
+            self.gdba_pending_initialized = pending_initialized;
+            if was_na {
+                self.active_na_tconts.insert(alloc.tcont);
+            } else {
+                self.active_na_tconts.remove(&alloc.tcont);
+            }
+            if let Err(restore) = snapshot.restore(&mut self.mgmt.fsl) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                    "FSL business commit failed: {error}; restoring GDBA/GEM also failed: {restore}"
+                ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn config(&self) -> &OltSessionConfig {
         &self.config
     }
@@ -656,6 +696,9 @@ impl<B: Bus> FslOltSession<B> {
         )?;
         self.base_b_all_set_thd = read_b_all_set_thd(&mut self.mgmt.fsl)?;
         self.dba_granularity_8x = read_eight_times_dba_granularity(&mut self.mgmt.fsl)?;
+        // An ONU may send upstream OMCI before our first request. Route it to
+        // the SPI reader before discovery and OMCC grants can start.
+        self.mgmt.configure_omci_spi(checkpoint)?;
         set_mask(&mut self.mgmt.fsl, GponInterrupt::PloamRx, true)?;
         set_mask(&mut self.mgmt.fsl, GponInterrupt::OmciRx, true)?;
         set_all_gpon_int_masks(&mut self.mgmt.fsl, true)?;
@@ -993,18 +1036,19 @@ impl<B: Bus> FslOltSession<B> {
     ) -> io::Result<Option<ManagedOnu>> {
         self.require_initialized()?;
         self.require_allocation_allowed()?;
-        if record.message_id() != PLOAM_MSG_ACK {
+        let Some(ack) = fttr_core::ploam::PloamAck::from_raw_body(&record.frame) else {
             return Ok(None);
-        }
+        };
         let Some(onu_id) = record.onu_id() else {
             return Ok(None);
         };
-        let acked_msg_id = record.frame[2];
-        if acked_msg_id != PLOAM_MSG_CONFIGURE_PORT_ID {
+        if ack.acknowledged_message_id != PLOAM_MSG_CONFIGURE_PORT_ID {
             return Ok(None);
         }
-        let enable = record.frame[5] != 0;
-        let sequence = u16::from_be_bytes([record.frame[8], record.frame[9]]);
+        // Per G.984.3 §9.2.4.9, `echoed_downstream[2]` is Configure_Port-ID byte 2
+        // (activate flag) and `echoed_downstream[5..7]` carries FSL's 2-byte sequence.
+        let enable = ack.echoed_downstream[2] != 0;
+        let sequence = u16::from_be_bytes([ack.echoed_downstream[5], ack.echoed_downstream[6]]);
         let Some(existing) = self.onus.get(&onu_id).copied() else {
             return Ok(None);
         };

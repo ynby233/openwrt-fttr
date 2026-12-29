@@ -51,18 +51,24 @@ pub struct PlatformOperations {
     pub npu_offload: bool,
     pub omci_mib: bool,
     pub downstream_fec: bool,
+    #[serde(default)]
+    pub onu_pinning: bool,
+    #[serde(default)]
+    pub onu_reboot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub gspon_symmetric_discovery: Option<bool>,
 }
 
+/// Platform-neutral calibration semantics exposed to clients.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformCalibrationProfile {
-    Ux3326,
-    Ux3326sFactory,
-    Gn25l99Factory,
+    /// Host-managed, editable coefficient calibration and software temperature LUT.
+    Editable,
+    /// Device-native factory calibration table or OEM flash record.
+    Factory,
 }
 
 #[derive(Serialize, Deserialize)]

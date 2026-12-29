@@ -21,6 +21,16 @@ use std::{
 pub trait OmciTransport: Send {
     fn send(&mut self, frame: &BaselineFrame) -> io::Result<()>;
     fn receive(&mut self) -> io::Result<Option<BaselineFrame>>;
+    /// Wait until a matching frame arrives or `deadline` expires.
+    /// Non-blocking transports inherit `receive()`.
+    fn receive_until(&mut self, _deadline: Instant) -> io::Result<Option<BaselineFrame>> {
+        self.receive()
+    }
+    /// Returns `true` when `receive_until` blocks on OS readiness events so
+    /// `OmciSession` skips polling sleeps.
+    fn waits_internally(&self) -> bool {
+        false
+    }
     fn set_deadline(&mut self, _deadline: Option<Instant>) {}
 }
 
@@ -84,10 +94,8 @@ pub struct OmciSession {
 
 /// An upload snapshot owned by one serialized ONU worker. It must be discarded
 /// if another MIB upload is started or the registration changes.
-#[cfg(any(
-    feature = "platform-fiberhome-an4475-g2",
-    feature = "platform-tianyi-tyfza1"
-))]
+///
+/// Platform-agnostic G.988 §A.3.12–§A.3.13 resumable MIB upload cursor.
 pub(crate) struct MibUpload {
     assembler: Option<MibAssembler>,
     next: u16,
@@ -95,10 +103,6 @@ pub(crate) struct MibUpload {
     pending: Option<MibTransaction>,
 }
 
-#[cfg(any(
-    feature = "platform-fiberhome-an4475-g2",
-    feature = "platform-tianyi-tyfza1"
-))]
 struct MibTransaction {
     request: RequestFrame,
     sent_at: Option<Instant>,
@@ -229,6 +233,9 @@ impl OmciSession {
         }
         Ok(())
     }
+    /// G.988 Annex B.2.1 / Appendix I.1.2.2: retransmissions of the same OMCI request
+    /// after a response timeout reuse the identical Transaction Correlation Identifier (TCI)
+    /// so the ONU can recognize duplicates without re-executing non-idempotent actions.
     fn transact_attempts(
         &mut self,
         message_type: u8,
@@ -268,17 +275,19 @@ impl OmciSession {
             while Instant::now() < end {
                 self.check_active()
                     .map_err(SingleShotError::UncertainAfterSend)?;
+                let wait_end = self.deadline.map_or(end, |outer| outer.min(end));
                 match self
                     .transport
-                    .receive()
+                    .receive_until(wait_end)
                     .map_err(SingleShotError::UncertainAfterSend)?
                 {
                     Some(frame) if frame.answers(&request) => {
                         std::thread::sleep(Duration::from_millis(25));
                         return Ok(frame);
                     }
-                    Some(_) => std::thread::sleep(Duration::from_millis(2)),
-                    None => std::thread::sleep(Duration::from_millis(2)),
+                    Some(_) if self.transport.waits_internally() => {}
+                    None if self.transport.waits_internally() => {}
+                    Some(_) | None => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
         }
@@ -366,6 +375,28 @@ impl OmciSession {
             .ok_or_else(|| invalid("no complete ME layout"))?;
         let (_, data) = AttributeCodec::encode(def, values, AttributeContext::CreateRequest)?;
         self.create(class_id, entity_id, &data)
+    }
+    /// Send one typed CREATE. Callers must reconcile an uncertain result by reading
+    /// the instance back, rather than retrying CREATE or deleting on a timeout.
+    pub(crate) fn create_attributes_once(
+        &mut self,
+        class_id: u16,
+        entity_id: u16,
+        values: &[(u8, AttributeValue)],
+    ) -> io::Result<()> {
+        let def = MeRegistry::get(class_id)
+            .filter(|d| d.layout_supported)
+            .ok_or_else(|| invalid("no complete ME layout"))?;
+        let (_, data) = AttributeCodec::encode(def, values, AttributeContext::CreateRequest)?;
+        let frame = self
+            .transact_once(
+                Action::Create.request_type(),
+                class_id,
+                entity_id,
+                RequestBody::Create { data: &data }.encode()?,
+            )
+            .map_err(SingleShotError::into_io_error)?;
+        check_result(&frame)
     }
     pub fn read_attributes(
         &mut self,
@@ -519,10 +550,6 @@ impl OmciSession {
         self.upload_mib_with_progress(|_, _| Ok(()))
     }
 
-    #[cfg(any(
-        feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
-    ))]
     pub(crate) fn begin_mib_upload(&mut self) -> MibUpload {
         MibUpload {
             assembler: None,
@@ -532,11 +559,8 @@ impl OmciSession {
         }
     }
 
-    /// Retain the exact request and retry state when an automatic poll slice ends.
-    #[cfg(any(
-        feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
-    ))]
+    /// Retain the exact request (including TCI per G.988 Annex B.2.1) and retry
+    /// state when an automatic poll slice ends.
     fn resume_mib_transaction(
         &mut self,
         pending: &mut MibTransaction,
@@ -548,8 +572,12 @@ impl OmciSession {
         };
         loop {
             self.check_active()?;
-            if pending.sent_at.is_some() {
-                if let Some(frame) = self.transport.receive()? {
+            if let Some(sent_at) = pending.sent_at {
+                let attempt_end = sent_at + timeout;
+                let wait_end = self
+                    .deadline
+                    .map_or(attempt_end, |outer| outer.min(attempt_end));
+                if let Some(frame) = self.transport.receive_until(wait_end)? {
                     if frame.answers(&pending.request) {
                         std::thread::sleep(Duration::from_millis(25));
                         return Ok(frame);
@@ -564,16 +592,13 @@ impl OmciSession {
                 self.transport.send(&pending.request)?;
                 pending.sent_at = Some(Instant::now());
                 pending.attempts += 1;
+            } else if !self.transport.waits_internally() {
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
     /// Fetch exactly one record; a failed request never advances the cursor.
-    #[cfg(any(
-        feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
-    ))]
     pub(crate) fn next_mib_record(&mut self, upload: &mut MibUpload) -> io::Result<bool> {
         if upload.assembler.is_some() && upload.next >= upload.count {
             return Ok(true);
@@ -613,10 +638,6 @@ impl OmciSession {
         Ok(upload.next == upload.count)
     }
 
-    #[cfg(any(
-        feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
-    ))]
     pub(crate) fn finish_mib_upload(upload: MibUpload) -> MibReport {
         upload.assembler.expect("completed MIB upload").finish()
     }

@@ -4,7 +4,8 @@ use crate::{
     platform::{
         adapter::{PlatformAdapter, PlatformDescriptor},
         backend::{PlatformBackend, PlatformDiagnostics},
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{BusinessTransaction, OmccSessionGuard},
+        context::{ChannelGuard, PlatformContext},
         resources::Resources,
         runtime::SelectionError,
     },
@@ -29,7 +30,6 @@ impl PlatformBackend for An4475G2 {
         fttr_core::platform::operations(
             fttr_core::platform::adapter::PlatformId::FiberhomeAn4475G2,
             cfg!(feature = "npu"),
-            false,
         )
     }
 
@@ -41,8 +41,16 @@ impl PlatformBackend for An4475G2 {
         Ok(Box::new(runtime::FslOmciTransport::new(id, epoch)?))
     }
 
-    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
-        Ok(Box::new(runtime::FslManagementLease::open(id, epoch)?))
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>> {
+        runtime::open_omcc_session(id, epoch)
+    }
+
+    fn begin_business(
+        &self,
+        id: u8,
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>> {
+        Ok(Box::new(runtime::FslBusinessTransaction::open(id, epoch)?))
     }
 
     fn channel(&self, _id: u8, _channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
@@ -69,8 +77,9 @@ impl PlatformBackend for An4475G2 {
         _vendor: [u8; 4],
         requests: &std::sync::mpsc::Receiver<crate::controller::inventory::WorkerRequest>,
         wake: std::sync::Arc<crate::platform::openwrt::wake::Wake>,
+        evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
-        health::watch(platform, id, cancellation, requests, wake)
+        health::watch(platform, id, cancellation, requests, wake, evidence)
     }
 
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError> {

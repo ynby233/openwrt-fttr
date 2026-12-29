@@ -311,6 +311,9 @@ impl Handlers {
             request,
         )
     }
+    fn scan_topology_clients(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        ubus_common::scan_topology_clients(&self.jobs)
+    }
     fn get_device_mac_hints(
         &self,
         request: DeviceMacHintsRequest,
@@ -350,6 +353,20 @@ impl Handlers {
             Err(error) => CalibrationInfoReply::Error(CommandError {
                 error: error.to_string(),
             }),
+        })
+    }
+    fn get_temperature_compensation(
+        &self,
+        _: EmptyRequest,
+    ) -> Result<TemperatureCompensationReply, i32> {
+        let status = crate::platform::h3c_hm2004_du::calibration::RUNTIME
+            .read()
+            .map_err(|_| UBUS_ERROR_INTERNAL)?
+            .compensation
+            .clone();
+        Ok(TemperatureCompensationReply {
+            supported: true,
+            status: Some(status),
         })
     }
     fn select_calibration(

@@ -14,7 +14,11 @@ use crate::{
     },
     ipc::{self, SubDevice},
     platform::{
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{
+            AllocPreparation, BusinessTransaction, BusinessTxState, EpochOmccGuard,
+            GrantFloorEffect, OmccSessionGuard,
+        },
+        context::{ChannelGuard, PlatformContext},
         openwrt::network,
     },
     pon_engine::{
@@ -29,7 +33,7 @@ use fttr_api::{
     SyncStatusReply,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::net::UnixStream,
@@ -198,25 +202,12 @@ pub(super) fn with_olt_or_open<T>(
     f(&mut olt)
 }
 
-fn registration_mismatch() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotConnected,
-        "ONU registration epoch is no longer active",
-    )
-}
-
 pub(super) fn open_epoch(id: u8, expected: Option<u64>) -> io::Result<u64> {
     let slots = runtime_state()
         .live_slots
         .lock()
         .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
-    let slot = slots.get(&id).ok_or_else(registration_mismatch)?;
-    if let Some(exp) = expected {
-        if slot.epoch != exp {
-            return Err(registration_mismatch());
-        }
-    }
-    Ok(slot.epoch)
+    crate::platform::slot_epoch::validate_epoch(slots.get(&id).map(|slot| slot.epoch), expected)
 }
 
 pub(super) fn send_omci(id: u8, epoch: Option<u64>, frame: &BaselineFrame) -> io::Result<()> {
@@ -243,95 +234,102 @@ pub(super) fn receive_omci(id: u8, epoch: Option<u64>) -> io::Result<Option<Base
     Ok(hub.pop_rx(id))
 }
 
-const ASSIGN_ALLOC_PLOAM_REPEATS: usize = 3;
-const ASSIGN_ALLOC_SETTLE_DELAY: Duration = Duration::from_millis(5);
-
-fn commit_business(
-    modified: &mut bool,
-    disarmed: &mut bool,
-    configure: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    if !*modified {
-        // Mark before touching hardware so a failed partial write is revoked on Drop.
-        *modified = true;
-        configure()?;
-    }
-    *disarmed = true;
-    Ok(())
-}
-
-fn should_revoke_on_drop(modified: bool, disarmed: bool) -> bool {
-    modified && !disarmed
-}
-
-fn configure_business_datapath(id: u8, epoch: u64) -> io::Result<()> {
-    open_epoch(id, Some(epoch))?;
-    let res = super::active_resources().onu(id)?;
+/// Acquires the OLT hardware mutex FIRST and validates `live_slots` epoch INSIDE
+/// the same critical section (lock order: `olt -> live_slots`), eliminating the
+/// TOCTOU window between epoch check and hardware register write/revoke.
+fn with_olt_for_epoch<T>(
+    id: u8,
+    epoch: Option<u64>,
+    f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>,
+) -> io::Result<T> {
     with_olt(|olt| {
-        // Pango P2GL hardware MAC auto-transmits Assign_Alloc-ID during ranging;
-        // Cane Gen2 FPGA and UMM1001M ASIC need standard G.984.3 Assign_Alloc-ID
-        // (0x0A) for the slot's business Alloc-ID before enabling T-CONT 1 DBA.
-        if !olt.is_pango_gen1()? {
-            let frame = PloamFrame::gpon_assign_alloc_id(id, res.alloc_id, true);
-            for _ in 0..ASSIGN_ALLOC_PLOAM_REPEATS {
-                olt.send_ploam(&frame)?;
-            }
-            thread::sleep(ASSIGN_ALLOC_SETTLE_DELAY);
+        if let Some(expected) = epoch {
+            let slots = runtime_state()
+                .live_slots
+                .lock()
+                .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
+            crate::platform::slot_epoch::validate_epoch(
+                slots.get(&id).map(|slot| slot.epoch),
+                Some(expected),
+            )?;
         }
-        olt.activate_slot_dba(id)
+        f(olt)
     })
 }
 
-pub(crate) struct CaneManagementLease {
+const ASSIGN_ALLOC_PLOAM_REPEATS: usize = 3;
+const ASSIGN_ALLOC_SETTLE_DELAY: Duration = Duration::from_millis(5);
+
+pub(crate) fn open_omcc_session(
     id: u8,
-    epoch: u64,
-    business_modified: bool,
-    disarmed: bool,
+    expected: Option<u64>,
+) -> io::Result<Box<dyn OmccSessionGuard>> {
+    open_epoch(id, expected)?;
+    Ok(Box::new(EpochOmccGuard))
 }
 
-impl CaneManagementLease {
+fn prepare_cane_business_alloc(id: u8, epoch: u64) -> io::Result<AllocPreparation> {
+    let res = super::active_resources().onu(id)?;
+    with_olt_for_epoch(id, Some(epoch), |olt| {
+        // Pango P2GL hardware MAC auto-transmits Assign_Alloc-ID during ranging;
+        // Cane Gen2 FPGA and UMM1001M ASIC need standard G.984.3 §9.2.3.10
+        // Assign_Alloc-ID (0x0A) for the slot's business Alloc-ID before OMCI ME 262
+        // binding and T-CONT 1 DBA activation.
+        if olt.is_pango_gen1()? {
+            return Ok(AllocPreparation::HardwareManaged);
+        }
+        let frame = PloamFrame::assign_alloc_id(id, res.alloc_id, true);
+        for _ in 0..ASSIGN_ALLOC_PLOAM_REPEATS {
+            olt.send_ploam(&frame)?;
+        }
+        thread::sleep(ASSIGN_ALLOC_SETTLE_DELAY);
+        Ok(AllocPreparation::SoftwarePloamSent)
+    })
+}
+
+/// Tianyi TYFZA1 business provisioning transaction backed by [`BusinessTxState`].
+pub(crate) struct CaneBusinessTransaction {
+    id: u8,
+    epoch: u64,
+    state: BusinessTxState,
+}
+
+impl CaneBusinessTransaction {
     pub(crate) fn open(id: u8, expected: Option<u64>) -> io::Result<Self> {
         let epoch = open_epoch(id, expected)?;
         Ok(Self {
             id,
             epoch,
-            business_modified: false,
-            disarmed: false,
+            state: BusinessTxState::new(),
         })
     }
 }
 
-impl ManagementLease for CaneManagementLease {
-    fn set_business_grant_floor(&mut self, bytes: u16) -> io::Result<()> {
-        // Mark before touching hardware so partial configuration is cleaned up.
-        // A read-only management lease must not revoke persistent business.
-        self.business_modified = true;
-        if bytes == 0 {
-            revoke_business_for_epoch(self.id, Some(self.epoch))
-        } else {
-            configure_business_datapath(self.id, self.epoch)
-        }
+impl BusinessTransaction for CaneBusinessTransaction {
+    fn prepare_business_alloc(&mut self) -> io::Result<AllocPreparation> {
+        let id = self.id;
+        let epoch = self.epoch;
+        self.state
+            .prepare_once(|| prepare_cane_business_alloc(id, epoch))
     }
 
-    fn set_management_grant_floor(&mut self, _bytes: u16) -> io::Result<()> {
+    fn configure_grant_floors(
+        &mut self,
+        _management: Option<u16>,
+        _business: Option<u16>,
+    ) -> io::Result<GrantFloorEffect> {
+        // Validate epoch, but report honestly that Cane/UMM1001M/Pango do not
+        // implement numeric byte grant floors (never trigger premature DBA activation).
         open_epoch(self.id, Some(self.epoch))?;
-        Ok(())
+        Ok(GrantFloorEffect::UnsupportedByPlatform)
     }
 
-    fn disarm(&mut self) -> io::Result<()> {
-        commit_business(&mut self.business_modified, &mut self.disarmed, || {
-            configure_business_datapath(self.id, self.epoch)
-        })
-    }
-}
-
-impl Drop for CaneManagementLease {
-    fn drop(&mut self) {
-        if should_revoke_on_drop(self.business_modified, self.disarmed)
-            && open_epoch(self.id, Some(self.epoch)).is_ok()
-        {
-            let _ = with_olt(|olt| olt.revoke_slot_business_dba(self.id));
-        }
+    fn commit(&mut self) -> io::Result<()> {
+        self.prepare_business_alloc()?;
+        let id = self.id;
+        let epoch = self.epoch;
+        self.state
+            .commit_once(|| with_olt_for_epoch(id, Some(epoch), |olt| olt.activate_slot_dba(id)))
     }
 }
 
@@ -339,20 +337,21 @@ pub(crate) struct CaneChannelGuard;
 impl ChannelGuard for CaneChannelGuard {}
 
 pub(crate) fn send_ploam(frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
-    if let Some(exp) = epoch {
-        open_epoch(frame.onu_id, Some(exp))?;
-    }
-    with_olt(|olt| olt.send_ploam(frame))
+    with_olt_for_epoch(frame.onu_id, epoch, |olt| olt.send_ploam(frame))
 }
 
 pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
-    if let Some(exp) = epoch {
-        if open_epoch(id, Some(exp)).is_err() {
-            return Ok(());
+    with_olt_for_epoch(id, epoch, |olt| {
+        let _ = vport::set_port_up(id, false);
+        olt.revoke_slot_business_dba(id)
+    })
+    .or_else(|err| {
+        if epoch.is_some() && err.kind() == io::ErrorKind::NotConnected {
+            Ok(())
+        } else {
+            Err(err)
         }
-    }
-    let _ = vport::set_port_up(id, false);
-    with_olt(|olt| olt.revoke_slot_business_dba(id))
+    })
 }
 
 /// Attempts to locate and stream the Cane FPGA bitstream if the FPGA is not
@@ -1100,12 +1099,24 @@ fn poll_slots_once(
     services: &mut service::Services,
     full_identity_refresh: bool,
     stale_hold_mask: &mut u16,
+    reboot_hold_mask: &mut u16,
 ) -> io::Result<()> {
-    let prev_slots: BTreeMap<u8, LiveSlot> = runtime_state()
+    let mut prev_slots: BTreeMap<u8, LiveSlot> = runtime_state()
         .live_slots
         .lock()
         .map(|map| map.clone())
         .unwrap_or_default();
+    let reboot_pending: BTreeSet<u8> = services
+        .reboot_pending(Instant::now())
+        .into_iter()
+        .collect();
+    for &slot in &reboot_pending {
+        if prev_slots.remove(&slot).is_some() {
+            retire_slot(slot, pon_engine, services);
+            *reboot_hold_mask |= 1u16 << slot;
+            println!("[-] TYFZA1 ONU slot {slot} reboot acknowledged; retired immediately");
+        }
+    }
 
     let mut observations = Vec::with_capacity(usize::from(MAX_SLOTS));
     for slot in 0..MAX_SLOTS {
@@ -1128,6 +1139,13 @@ fn poll_slots_once(
         let current = prev_slots.get(&slot);
 
         if obs.online_o5 && obs.has_serial() {
+            if (*reboot_hold_mask & (1u16 << slot)) != 0 && reboot_pending.contains(&slot) {
+                // The ONU may still report O5 briefly before rebooting. Keep
+                // the retired slot reserved until O5 drops or grace expires.
+                *stale_hold_mask |= 1u16 << slot;
+                continue;
+            }
+            *reboot_hold_mask &= !(1u16 << slot);
             any_o5 = true;
             let same_onu =
                 current.is_some_and(|live| live.vendor == obs.vendor && live.serial == obs.serial);
@@ -1186,13 +1204,16 @@ fn poll_slots_once(
                     }
                 }
             }
-        } else if current.is_some() {
-            println!(
-                "[*] TYFZA1 ONU slot {slot} left O5 (status=0x{:08x}).",
-                obs.raw_status
-            );
-            retire_slot(slot, pon_engine, services);
-            *stale_hold_mask |= 1u16 << slot;
+        } else {
+            *reboot_hold_mask &= !(1u16 << slot);
+            if current.is_some() {
+                println!(
+                    "[*] TYFZA1 ONU slot {slot} left O5 (status=0x{:08x}).",
+                    obs.raw_status
+                );
+                retire_slot(slot, pon_engine, services);
+                *stale_hold_mask |= 1u16 << slot;
+            }
         }
     }
 
@@ -1958,6 +1979,7 @@ async fn run_async(platform: PlatformContext) {
             let mut poll_failures = 0u8;
             let mut poll_tick = 0u32;
             let mut stale_hold_mask = u16::MAX;
+            let mut reboot_hold_mask = 0u16;
 
             while ready_loop.load(Ordering::Acquire) && !stopping_loop.load(Ordering::Acquire) {
                 {
@@ -2014,6 +2036,7 @@ async fn run_async(platform: PlatformContext) {
                         &mut services,
                         full_identity_refresh,
                         &mut stale_hold_mask,
+                        &mut reboot_hold_mask,
                     ) {
                         Ok(()) => poll_failures = 0,
                         Err(error) => {
@@ -2236,50 +2259,5 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("top.bin: not found in archive"), "{msg}");
-    }
-
-    #[test]
-    fn read_only_lease_does_not_revoke_business_on_drop() {
-        assert!(!should_revoke_on_drop(false, false));
-        assert!(should_revoke_on_drop(true, false));
-        assert!(!should_revoke_on_drop(true, true));
-    }
-
-    #[test]
-    fn disarm_commits_business_once_and_prevents_drop_revocation() {
-        let (mut modified, mut disarmed) = (false, false);
-        let mut calls = 0usize;
-        commit_business(&mut modified, &mut disarmed, || {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert!(modified);
-        assert!(disarmed);
-        assert!(!should_revoke_on_drop(modified, disarmed));
-    }
-
-    #[test]
-    fn failed_business_commit_stays_armed_for_drop_cleanup() {
-        let (mut modified, mut disarmed) = (false, false);
-        let error = commit_business(&mut modified, &mut disarmed, || {
-            Err(io::Error::other("injected write failure"))
-        });
-        assert!(error.is_err());
-        assert!(modified);
-        assert!(!disarmed);
-        assert!(should_revoke_on_drop(modified, disarmed));
-    }
-
-    #[test]
-    fn already_modified_business_disarms_without_reconfiguration() {
-        let (mut modified, mut disarmed) = (true, false);
-        commit_business(&mut modified, &mut disarmed, || {
-            panic!("unexpected reconfiguration")
-        })
-        .unwrap();
-        assert!(disarmed);
-        assert!(!should_revoke_on_drop(modified, disarmed));
     }
 }

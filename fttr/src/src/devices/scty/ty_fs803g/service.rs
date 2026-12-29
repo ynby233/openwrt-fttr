@@ -9,12 +9,13 @@
 //! transition and successful OMCI readback do not prove RDPA or GEM forwarding;
 //! those require independent live data-plane evidence.
 
+use super::uplink;
 use crate::controller::business as me;
-use crate::controller::business::{create_verified_lenient, verify};
-use crate::platform::{context::PlatformContext, openwrt::onu_lock::lock_onu};
+use crate::controller::business::{verify, ProvisionSession};
+use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
+use crate::pon_engine::omci::error::is_instance_exists;
 use crate::pon_engine::omci::OmciSession;
-use crate::pon_engine::ploam::PloamFrame;
 use std::{
     io,
     sync::{atomic::AtomicBool, Arc},
@@ -34,192 +35,104 @@ pub fn configure(
     id: u8,
     cancellation: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
-    platform.resources().onu(id)?;
-    let _lock = lock_onu(id)?;
-    let mut session = OmciSession::new(platform.transport(id)?);
-    session.guard_registration(move || crate::controller::service::operation_confirmed(id));
-    if let Some(token) = cancellation {
-        session.cancel_when(token);
-    }
-    let mut lease = platform.management_lease(id)?;
-    let _channel = platform.channel(id, 0)?;
-
-    let resources = platform.resources().onu(id)?;
-    let port = resources.gem_id;
-    let alloc = resources.alloc_id;
+    let mut provision = ProvisionSession::open(platform, id, cancellation)?;
+    let port = provision.resources.gem_id;
+    let alloc = provision.resources.alloc_id;
 
     println!("SCTY_TY_FS803G_PROVISION_START id={id} port={port:04x}");
 
-    // Advertise the platform's business Alloc-ID with downstream PLOAM (0x0A).
-    let mut p = [0u8; 10];
-    p[0] = (alloc >> 4) as u8;
-    p[1] = (alloc << 4) as u8;
-    p[2] = 1;
-    for _ in 0..3 {
-        let _ = platform.send_ploam(&PloamFrame::new(id, 0x0a, p));
-    }
-    std::thread::sleep(Duration::from_millis(50));
+    // Step 1 (G.984.3 §9.2.3.10): prepare business Alloc-ID before OMCI ME 262 binding,
+    // preserving the Broadcom CMS 50 ms settle window before T-CONT reset/rebind.
+    let alloc_prep = provision.prepare_business_alloc()?;
+    provision.sleep_while_active(Duration::from_millis(50))?;
+    println!("SCTY_TY_FS803G_ALLOC_PREPARED id={id} alloc={alloc:04x} mode={alloc_prep:?}");
 
     // Verify vendor
-    let vendor_frame = session.get(256, 0, 0x8000)?;
-    let vendor_bytes = vendor_frame.payload.get(3..7).unwrap_or(b"UNKN").to_vec();
+    let vendor_bytes = provision.read_vendor_id()?;
     println!(
         "SCTY_TY_FS803G_VENDOR id={id} vendor={:?}",
         String::from_utf8_lossy(&vendor_bytes)
     );
+    let session = &mut provision.session;
+
+    // These are prerequisites, not optional templates: the IW and both bridge
+    // ports reference them. Establish them before retiring the old uplink.
+    uplink::ensure_profiles(session)?;
+
+    // Retire only profile-owned current and old chains. Do this before resetting
+    // the T-CONT: the ONU retains these objects across daemon/OLT restarts.
+    uplink::retire_previous(
+        session,
+        port,
+        platform.all_allocations().iter().map(|entry| entry.gem_id),
+    )?;
 
     // Set ONU-G credential status=1 if supported
     let _ = session.set_attributes(256, 0, &[(12, V::number(1))]);
 
-    // Retire stale ANI/GEM entries from other slots
-    retire_stale_ani(platform, &mut session, port)?;
+    bind_tcont(session, alloc, std::thread::sleep)?;
 
-    // Clean up any stale current_port entities before T-CONT transition
-    let _ = session.delete(47, port);
-    let _ = session.delete(266, port);
-    let _ = session.delete(268, port);
-    let _ = session.delete(84, port);
+    uplink::configure(session, port)?;
 
-    // Use the mode-independent unassigned value, not the mode-0-only 0x00ff.
-    let current_alloc = session
-        .get(262, TY_FS803G_TCONT, 0x8000)
-        .ok()
-        .and_then(|frame| {
-            frame
-                .payload
-                .get(3..5)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-        });
-
-    println!("SCTY_TY_FS803G_TCONT_CURRENT instance={TY_FS803G_TCONT:04x} alloc={current_alloc:?}");
-
-    if current_alloc != Some(0xffff) {
-        println!("SCTY_TY_FS803G_TCONT_RESET_UNASSIGNED instance={TY_FS803G_TCONT:04x}");
-        session.set_attributes(262, TY_FS803G_TCONT, &[(1, V::number(0xffff))])?;
-        verify(
-            &mut session,
-            262,
-            TY_FS803G_TCONT,
-            0x8000,
-            &0xffffu16.to_be_bytes(),
-        )?;
-        std::thread::sleep(Duration::from_millis(50));
+    // Optional transparent filter. CREATE can only add it; preserve any existing rules.
+    if let Err(error) = session.create_attributes_once(84, port, &me::vlan_filter()) {
+        if !is_instance_exists(&error) {
+            println!("SCTY_TY_FS803G_ANI_FILTER_SKIPPED instance={port:04x}: {error}");
+        }
     }
-
-    println!("SCTY_TY_FS803G_TCONT_SET_TARGET instance={TY_FS803G_TCONT:04x} alloc={alloc:04x}");
-    session.set_attributes(262, TY_FS803G_TCONT, &[(1, V::number(alloc.into()))])?;
-    std::thread::sleep(Duration::from_millis(50));
-    verify(
-        &mut session,
-        262,
-        TY_FS803G_TCONT,
-        0x8000,
-        &alloc.to_be_bytes(),
-    )?;
-
-    // Preserve the factory queue scheduler association. This firmware accepts
-    // a null pointer in its queue setup path, but rejects changing 0000 to 8000
-    // once the queue is in use (rcl_priorityQueueGObject, ret=9002). Neither a
-    // matching scheduler entity number nor SET success proves it is writable.
-
-    // GAL Ethernet profile (ME 272)
-    if let Err(error) =
-        create_verified_lenient(&mut session, 272, TY_FS803G_GAL_PROFILE, &me::gal(), &[1])
-    {
-        println!("SCTY_TY_FS803G_GAL_REUSED instance={TY_FS803G_GAL_PROFILE:04x}: {error}");
-    }
-
-    // MAC Bridge Service Profile (ME 45)
-    if let Err(error) = create_verified_lenient(
-        &mut session,
-        45,
-        TY_FS803G_BRIDGE_PROFILE,
-        &me::bridge_profile(),
-        &[1, 2, 3],
-    ) {
-        println!(
-            "SCTY_TY_FS803G_BRIDGE_PROFILE_REUSED instance={TY_FS803G_BRIDGE_PROFILE:04x}: {error}"
-        );
-    }
-
-    // GEM Port Network CTP (ME 268) & GEM IW TP (ME 266)
-    create_gem_port(
-        &mut session,
-        port,
-        port,
-        TY_FS803G_TCONT,
-        TY_FS803G_PRIO_QUEUE,
-        TY_FS803G_BRIDGE_PROFILE,
-        TY_FS803G_GAL_PROFILE,
-    )?;
-
-    // Uplink ANI Bridge Port (ME 47, tp=5 GEM IW TP, port_num=6)
-    let ani_port_num = 6u8;
-    create_verified_lenient(
-        &mut session,
-        47,
-        port,
-        &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, ani_port_num, 5, port),
-        &[1, 2, 3, 4],
-    )?;
-
-    // Optional VLAN Tagging Filter Data (ME 84)
-    let _ = create_verified_lenient(&mut session, 84, port, &me::vlan_filter(), &[1, 2]);
 
     // Check or create VEIP Bridge Port (ME 47 instance 0x0201)
     let bp_inst = TY_FS803G_VEIP_BP;
-    let bp_present = match session.get(47, bp_inst, 0xf000) {
-        Ok(frame) => veip_bridge_present(&frame.payload[3..9])?,
-        Err(error) if crate::pon_engine::omci::error::is_absent(&error) => false,
-        Err(error) => return Err(error),
-    };
-    if !bp_present {
-        create_verified_lenient(
-            &mut session,
-            47,
-            bp_inst,
-            &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
-            &[1, 2, 3, 4],
-        )?;
-        println!("SCTY_TY_FS803G_VEIP_BP_CREATED instance={bp_inst:04x}");
-    } else {
-        println!("SCTY_TY_FS803G_VEIP_BP_REUSED instance={bp_inst:04x}");
+    let bp_rule = me::EntityProof::new_with_wildcards(
+        47,
+        bp_inst,
+        &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
+        &[1, 2, 3, 4],
+        &[2],
+    )?;
+    match bp_rule.ensure(session, me::ProfileProtection::ExactZeroAbsent)? {
+        me::WriteOutcome::ExistingVerified => {
+            println!("SCTY_TY_FS803G_VEIP_BP_REUSED instance={bp_inst:04x}");
+        }
+        _ => println!("SCTY_TY_FS803G_VEIP_BP_CREATED instance={bp_inst:04x}"),
     }
 
     // Check or create EVTO (ME 171 instance 0x0201)
     let evto_inst = TY_FS803G_VEIP_EVTO;
-    let evto_present = match session.get(171, evto_inst, 0x8200) {
-        Ok(frame) => veip_evto_present(&frame.payload[3..6])?,
-        Err(error) if crate::pon_engine::omci::error::is_absent(&error) => false,
-        Err(error) => return Err(error),
-    };
-    if !evto_present {
-        create_verified_lenient(
-            &mut session,
-            171,
-            evto_inst,
-            &me::evto(10, TY_FS803G_VEIP_ENDPOINT),
-            &[1, 7],
-        )?;
-        println!("SCTY_TY_FS803G_EVTO_CREATED instance={evto_inst:04x}");
-    } else {
-        println!("SCTY_TY_FS803G_EVTO_REUSED instance={evto_inst:04x}");
+    match me::evto::ensure_evto(
+        session,
+        evto_inst,
+        10,
+        TY_FS803G_VEIP_ENDPOINT,
+        me::ProfileProtection::ExactZeroAbsent,
+    )? {
+        me::WriteOutcome::ExistingVerified => {
+            println!("SCTY_TY_FS803G_EVTO_REUSED instance={evto_inst:04x}");
+        }
+        _ => println!("SCTY_TY_FS803G_EVTO_CREATED instance={evto_inst:04x}"),
     }
 
     // Downstream mode transparent
-    match session.set_attributes(171, evto_inst, &[(5, V::number(1))]) {
-        Ok(()) => {
-            let _ = verify(&mut session, 171, evto_inst, 0x0800, &[1]);
-        }
-        Err(error) => {
-            println!(
-                "SCTY_TY_FS803G_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}"
-            );
-        }
+    if let Err(error) = me::evto::set_evto_downstream_transparent(session, evto_inst) {
+        println!("SCTY_TY_FS803G_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}");
     }
 
     if let Err(error) = session.with_timeout(Duration::from_secs(30), |session| {
-        apply_transparent_evto_table(session, evto_inst)
+        let outcome = me::apply_transparent_evto_table(
+            session,
+            evto_inst,
+            me::EvtoTablePolicy::MergeMissing,
+        )?;
+        if let me::EvtoOutcome::MergedTransparent {
+            bytes,
+            rows_written,
+        } = outcome
+        {
+            println!(
+                "SCTY_TY_FS803G_EVTO_TRANSPARENT_READY instance={evto_inst:04x} len={bytes} written={rows_written}"
+            );
+        }
+        Ok(())
     }) {
         if matches!(
             error.kind(),
@@ -242,206 +155,55 @@ pub fn configure(
 
     // Bootstrap TR-069 ME 340 management server
     println!("SCTY_TY_FS803G_TR069_BOOTSTRAP id={id} instance={TY_FS803G_VEIP_ENDPOINT:04x}");
-    crate::controller::management::bootstrap(&mut session, id, TY_FS803G_VEIP_ENDPOINT);
+    crate::controller::management::bootstrap(session, id, TY_FS803G_VEIP_ENDPOINT);
 
     // Current miniOLT DBRu-driven scheduling leaves this model with report-only
     // grants. A bounded measured floor permits upstream traffic while leaving
     // most shared upstream bandwidth available to other ONUs. Keep this policy
-    // model-local; the platform lease preserves it across temporary diagnostics.
-    lease.set_business_grant_floor(1300)?;
-    // The measured two-byte OMCC polling allocation causes receive errors when
-    // followed by this ONU's business allocation. A 60-byte allocation preserved
-    // both IDs and eliminated BIP growth in bounded field comparisons. Persist
-    // it through the same reversible lease, and require the final OMCI GET below
-    // to succeed before committing ownership. This is not a proof of IP service.
-    lease.set_management_grant_floor(60)?;
-    println!("SCTY_TY_FS803G_BUSINESS_GRANT_FLOOR id={id} bytes=1300");
+    // model-local; the platform transaction preserves it across temporary reads.
+    // The 60-byte management floor avoids receive errors on HM2004-DU; require
+    // the final OMCI checks below to succeed before committing ownership.
+    let floor_effect = provision.configure_grant_floors(Some(60), Some(1300))?;
+    println!("SCTY_TY_FS803G_BUSINESS_GRANT_FLOOR id={id} bytes=1300 effect={floor_effect:?}");
 
-    verify(&mut session, 256, 0, 0x8000, &vendor_bytes)?;
+    provision.verify_vendor_id(&vendor_bytes)?;
+    uplink::verify_profiles(&mut provision.session)?;
     println!(
         "SCTY_TY_FS803G_BRIDGE_SERVICE_READBACK_OK gem={port:04x} veip={TY_FS803G_VEIP_ENDPOINT:04x}"
     );
 
-    // Keep Alloc-ID and FPGA channel permanently armed for business
-    lease.disarm()?;
+    // Commit and persist Alloc-ID and hardware datapath forwarding.
+    provision.commit()?;
     println!("SCTY_TY_FS803G_LEASE_PERSISTED id={id} port={port:04x}");
     Ok(())
 }
 
-fn veip_bridge_present(data: &[u8]) -> io::Result<bool> {
-    // An entirely empty factory record has no ownership to preserve. Never
-    // replace a nonempty foreign binding, including a partially initialized one.
-    if data == [0; 6] {
-        return Ok(false);
-    }
-    if data.len() == 6
-        && data[..2] == TY_FS803G_BRIDGE_PROFILE.to_be_bytes()
-        && data[3] == 11
-        && data[4..6] == TY_FS803G_VEIP_ENDPOINT.to_be_bytes()
-    {
-        return Ok(true);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "VEIP bridge port association mismatch",
-    ))
-}
-
-fn veip_evto_present(data: &[u8]) -> io::Result<bool> {
-    match data {
-        [0, 0, 0] => Ok(false),
-        [10, 0x04, 0x01] => Ok(true),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "VEIP EVTO association mismatch",
-        )),
-    }
-}
-
-fn retire_stale_ani(
-    platform: PlatformContext,
+fn bind_tcont(
     session: &mut OmciSession,
-    current_port: u16,
+    alloc: u16,
+    mut settle: impl FnMut(Duration),
 ) -> io::Result<()> {
-    for old in platform
-        .resources()
-        .allocations
-        .iter()
-        .map(|entry| entry.gem_id)
-    {
-        if old == current_port {
-            continue;
-        }
-        // A successful GET alone does not prove ownership. Some firmware returns
-        // zero/default values for unused instances. Only retire our bridge's ANI
-        // binding to the corresponding slot GEM, not arbitrary existing entities.
-        let frame = match session.get(47, old, 0xf000) {
-            Ok(frame) => frame,
-            Err(error) if crate::pon_engine::omci::error::is_absent(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let binding = &frame.payload[3..9];
-        if stale_ani_binding(binding, old) {
-            println!("SCTY_TY_FS803G_RETIRE_STALE_ANI instance={old:04x}");
-            for class in [47, 266, 268, 84] {
-                match session.delete(class, old) {
-                    Ok(()) => println!("SCTY_TY_FS803G_RETIRED class={class} instance={old:04x}"),
-                    Err(error) if crate::pon_engine::omci::error::is_absent(&error) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
+    // Even a matching Alloc-ID must go through the mode-independent unassigned
+    // value: a successful GET of the old value does not prove Root TM was applied.
+    let frame = session.get(262, TY_FS803G_TCONT, 0x8000)?;
+    if frame.payload[3..5] != [0xff, 0xff] {
+        println!("SCTY_TY_FS803G_TCONT_RESET_UNASSIGNED instance={TY_FS803G_TCONT:04x}");
+        session.set_attributes(262, TY_FS803G_TCONT, &[(1, V::number(0xffff))])?;
+        verify(session, 262, TY_FS803G_TCONT, 0x8000, &[0xff, 0xff])?;
+        settle(Duration::from_millis(50));
     }
-    Ok(())
+    println!("SCTY_TY_FS803G_TCONT_SET_TARGET instance={TY_FS803G_TCONT:04x} alloc={alloc:04x}");
+    session.set_attributes(262, TY_FS803G_TCONT, &[(1, V::number(alloc.into()))])?;
+    settle(Duration::from_millis(50));
+    verify(session, 262, TY_FS803G_TCONT, 0x8000, &alloc.to_be_bytes())
 }
 
-fn stale_ani_binding(binding: &[u8], gem: u16) -> bool {
-    binding.len() == 6
-        && binding[..2] == TY_FS803G_BRIDGE_PROFILE.to_be_bytes()
-        && binding[3] == 5
-        && binding[4..6] == gem.to_be_bytes()
-}
-
-fn create_gem_port(
-    session: &mut OmciSession,
-    instance: u16,
-    port: u16,
-    tcont: u16,
-    prio_queue: u16,
-    bridge: u16,
-    gal: u16,
-) -> io::Result<()> {
-    create_verified_lenient(
-        session,
-        268,
-        instance,
-        &me::gem_ctp(port, tcont, prio_queue),
-        &[1, 2, 3],
-    )?;
-    match session.get(268, instance, 0x1000) {
-        Ok(frame) if frame.payload[3..5] != prio_queue.to_be_bytes() => {
-            session.set_attributes(268, instance, &[(4, V::number(prio_queue.into()))])?;
-            println!(
-                "GEM_UPSTREAM_TM_REPAIRED instance={instance:04x} prio_queue={prio_queue:04x}"
-            );
-        }
-        Ok(_) => {}
-        Err(_) => {}
-    }
-    create_verified_lenient(
-        session,
-        266,
-        instance,
-        &me::gem_iw(instance, bridge, gal),
-        &[1, 2, 3, 4, 7],
-    )
-}
-
-fn apply_transparent_evto_table(session: &mut OmciSession, instance: u16) -> io::Result<()> {
-    let before = session.get_table(171, instance, 0x0400)?;
-    println!(
-        "SCTY_TY_FS803G_EVTO_TABLE instance={instance:04x} len={}",
-        before.len()
-    );
-    let rules = transparent_rules();
-    validate_evto_table(&before)?;
-    // Preserve unrelated factory rules and avoid rewriting already correct rows.
-    for (index, row) in rules.iter().enumerate() {
-        if before.chunks_exact(16).any(|existing| existing == row) {
-            continue;
-        }
-        session
-            .set_attributes(171, instance, &[(6, V::octets(row))])
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("EVTO SET instance={instance:04x} row={index}: {error}"),
-                )
-            })?;
-        println!("SCTY_TY_FS803G_EVTO_ROW_SET instance={instance:04x} row={index}");
-    }
-    let after = session.get_table(171, instance, 0x0400)?;
-    validate_evto_table(&after)?;
-    if !rules
-        .iter()
-        .all(|row| after.chunks_exact(16).any(|existing| existing == row))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("EVTO readback missing transparent rules instance={instance:04x}"),
-        ));
-    }
-    println!(
-        "SCTY_TY_FS803G_EVTO_TRANSPARENT_READY instance={instance:04x} len={}",
-        after.len()
-    );
-    Ok(())
-}
-
-fn validate_evto_table(table: &[u8]) -> io::Result<()> {
-    if table.len() % 16 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "EVTO table has incomplete row",
-        ));
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 fn transparent_rules() -> Vec<Vec<u8>> {
-    [
-        (0xf8000000u32, 0xf8000000u32),
-        (0xf8000000, 0xe8000000),
-        (0xe8000000, 0xe8000000),
-    ]
-    .into_iter()
-    .map(|(outer, inner)| {
-        [outer, inner, 0x000f0000, 0x000f0000]
-            .into_iter()
-            .flat_map(u32::to_be_bytes)
-            .collect()
-    })
-    .collect()
+    me::transparent_evto_rules()
+        .into_iter()
+        .map(|row| row.to_vec())
+        .collect()
 }
 
 #[cfg(test)]
@@ -454,12 +216,17 @@ mod tests {
     // and accepted writes that fail to appear in a subsequent table snapshot.
     struct Script {
         replies: VecDeque<(u8, [u8; 32])>,
+        expected_tcont_requests: Option<VecDeque<&'static [u8]>>,
         pending: Option<BaselineFrame>,
     }
     impl OmciTransport for Script {
         fn send(&mut self, request: &BaselineFrame) -> io::Result<()> {
             let (kind, payload) = self.replies.pop_front().expect("unexpected OMCI operation");
             assert_eq!(request.message_type, kind);
+            if let Some(expected) = self.expected_tcont_requests.as_mut() {
+                assert_eq!((request.class_id, request.instance_id), (262, 0x8000));
+                assert!(request.payload.starts_with(expected.pop_front().unwrap()));
+            }
             self.pending = Some(BaselineFrame::new(
                 request.transaction_id,
                 kind & !0x40 | 0x20,
@@ -489,15 +256,54 @@ mod tests {
     fn session(replies: Vec<(u8, [u8; 32])>) -> OmciSession {
         OmciSession::new(Script {
             replies: replies.into(),
+            expected_tcont_requests: None,
             pending: None,
         })
+    }
+    #[test]
+    fn retained_target_alloc_still_goes_through_unassigned() {
+        fn readback(alloc: u16) -> [u8; 32] {
+            let mut payload = [0; 32];
+            payload[1..3].copy_from_slice(&0x8000u16.to_be_bytes());
+            payload[3..5].copy_from_slice(&alloc.to_be_bytes());
+            payload
+        }
+        let mut session = OmciSession::new(Script {
+            replies: [
+                (0x49, readback(0x0100)),
+                (0x48, [0; 32]),
+                (0x49, readback(0xffff)),
+                (0x48, [0; 32]),
+                (0x49, readback(0x0100)),
+            ]
+            .into(),
+            expected_tcont_requests: Some(
+                [
+                    &[0x80, 0][..],
+                    &[0x80, 0, 0xff, 0xff],
+                    &[0x80, 0],
+                    &[0x80, 0, 1, 0],
+                    &[0x80, 0],
+                ]
+                .into(),
+            ),
+            pending: None,
+        });
+        let mut delays = Vec::new();
+        bind_tcont(&mut session, 0x0100, |delay| delays.push(delay)).unwrap();
+        assert_eq!(delays, [Duration::from_millis(50); 2]);
     }
     #[test]
     fn complete_factory_rules_are_reused_without_set() {
         let table = transparent_rules().concat();
         let mut replies = table_replies(&table);
         replies.extend(table_replies(&table));
-        apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap();
+        me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap();
     }
     #[test]
     fn rejected_write_stops_before_reporting_ready() {
@@ -505,7 +311,12 @@ mod tests {
         let mut rejected = [0; 32];
         rejected[0] = 3;
         replies.push((0x48, rejected));
-        let error = apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap_err();
+        let error = me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("row=0"));
         assert!(error.to_string().contains("result=3"));
     }
@@ -514,30 +325,43 @@ mod tests {
         let mut replies = table_replies(&[]);
         replies.extend([(0x48, [0; 32]); 3]);
         replies.extend(table_replies(&[]));
-        let error = apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap_err();
+        let error = me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("missing transparent rules"));
     }
     #[test]
     fn factory_recovery_never_authorizes_replacing_a_foreign_veip_binding() {
-        assert!(!veip_bridge_present(&[0; 6]).unwrap());
-        assert!(!veip_evto_present(&[0; 3]).unwrap());
-        assert!(veip_bridge_present(&[0, 1, 1, 11, 4, 1]).unwrap());
+        let bridge = me::EntityProof::new_with_wildcards(
+            47,
+            TY_FS803G_VEIP_BP,
+            &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
+            &[1, 2, 3, 4],
+            &[2],
+        )
+        .unwrap();
+        assert_eq!(bridge.evaluate(&[0; 6]), me::ProofState::Zero);
+        assert_eq!(bridge.evaluate(&[0, 1, 1, 11, 4, 1]), me::ProofState::Owned);
         // Reuse the actual port number rather than overwriting a valid endpoint.
-        assert!(veip_bridge_present(&[0, 1, 7, 11, 4, 1]).unwrap());
-        assert!(veip_evto_present(&[10, 4, 1]).unwrap());
+        assert_eq!(bridge.evaluate(&[0, 1, 7, 11, 4, 1]), me::ProofState::Owned);
         for foreign in [[0, 2, 1, 11, 4, 1], [0, 1, 1, 11, 4, 2], [0, 0, 1, 0, 0, 0]] {
-            assert!(veip_bridge_present(&foreign).is_err());
+            assert_eq!(bridge.evaluate(&foreign), me::ProofState::Foreign);
         }
-        assert!(veip_bridge_present(&[]).is_err());
-        assert!(veip_evto_present(&[10, 4, 2]).is_err());
-        assert!(veip_evto_present(&[0, 4, 1]).is_err());
-    }
-    #[test]
-    fn stale_cleanup_requires_owned_ani_binding() {
-        assert!(stale_ani_binding(&[0, 1, 6, 5, 1, 3], 0x0103));
-        assert!(!stale_ani_binding(&[0; 6], 0x0103));
-        assert!(!stale_ani_binding(&[0, 2, 6, 5, 1, 3], 0x0103));
-        assert!(!stale_ani_binding(&[0, 1, 1, 11, 4, 1], 0x0103));
-        assert!(!stale_ani_binding(&[0, 1, 6, 5, 1, 4], 0x0103));
+        assert_eq!(bridge.evaluate(&[]), me::ProofState::Foreign);
+
+        let evto = me::EntityProof::new(
+            171,
+            TY_FS803G_VEIP_EVTO,
+            &me::evto(10, TY_FS803G_VEIP_ENDPOINT),
+            &[1, 7],
+        )
+        .unwrap();
+        assert_eq!(evto.evaluate(&[0; 3]), me::ProofState::Zero);
+        assert_eq!(evto.evaluate(&[10, 4, 1]), me::ProofState::Owned);
+        assert_eq!(evto.evaluate(&[10, 4, 2]), me::ProofState::Foreign);
+        assert_eq!(evto.evaluate(&[0, 4, 1]), me::ProofState::Foreign);
     }
 }
