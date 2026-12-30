@@ -273,6 +273,26 @@ impl std::fmt::Display for BusinessStatus {
         Ok(())
     }
 }
+/// Recent per-ONU optical alarm, separate from GPON registration state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct OnuOpticalLoss {
+    pub losi: bool,
+    pub lofi: bool,
+}
+
+/// Previously registered identity. `last_onu_id` is historical, not addressable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct RecentOfflineOnu {
+    pub serial_number: String,
+    pub last_onu_id: u8,
+    pub vendor: String,
+    pub model: String,
+    pub firmware_version: String,
+    pub offline_seconds: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
@@ -284,6 +304,9 @@ pub struct SubGatewayStatus {
     pub state: RegistrationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
+    pub optical_loss_pending: Option<OnuOpticalLoss>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
     pub pon_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
@@ -292,11 +315,9 @@ pub struct SubGatewayStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub omci_auth: Option<crate::OmciAuthStatus>,
-    pub management: Option<crate::ManagementStatus>,
-    pub provisioning: Option<crate::ProvisioningStatus>,
-    pub services: Vec<crate::SyncItem>,
-    pub ssids: Vec<crate::SyncItem>,
-    pub wifi_sync: crate::WifiSync,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub sync: Option<crate::DeviceSyncSummary>,
     pub identity: Option<OnuIdentity>,
     #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
     pub identity_age_seconds: Option<u64>,

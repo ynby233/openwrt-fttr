@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     fs,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) fn snapshot(
@@ -18,6 +18,7 @@ pub(crate) fn snapshot(
     hardware: Hardware<'_>,
 ) -> FttrSystemStatus {
     let (devs, provisioning) = sources;
+    let observed_at = Instant::now();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -126,6 +127,18 @@ pub(crate) fn snapshot(
                     ),
                 },
             );
+            let optical_loss_pending = engine.optical_loss_pending(observed_at, onu);
+            let mut data_path = (hardware.data_path)(
+                onu.onu_id,
+                &sn_str,
+                telemetry
+                    .inventory
+                    .as_ref()
+                    .and_then(|sample| sample.current()),
+            );
+            if optical_loss_pending.is_some() && data_path.forwarding_verified == Some(true) {
+                data_path.forwarding_verified = Some(false);
+            }
             SubGatewayStatus {
                 onu_id: onu.onu_id,
                 vendor: onu.vendor_str(),
@@ -135,14 +148,11 @@ pub(crate) fn snapshot(
                     .unwrap_or_else(|| onu.model.clone()),
                 serial_number: sn_str.clone(),
                 state: onu.state,
+                optical_loss_pending,
                 pon_mode: onu.pon_mode.clone(),
                 upstream_phy_rate_gbps: onu.upstream_phy_rate_gbps,
                 omci_auth: Some(crate::omci_auth::status(&sn_str)),
-                management: desired.and_then(|d| d.management.clone()),
-                provisioning: desired.map(|d| d.provisioning.clone()),
-                services: desired.map(|d| d.services.clone()).unwrap_or_default(),
-                ssids: desired.map(|d| d.ssids.clone()).unwrap_or_default(),
-                wifi_sync: desired.map(|d| d.wifi_sync).unwrap_or_default(),
+                sync: desired.map(fttr_api::DeviceSync::summary),
                 business_status: {
                     let verified = onu.state == OnuState::O5Operation
                         && fs::read_to_string(format!(
@@ -156,9 +166,7 @@ pub(crate) fn snapshot(
                         .registered_business_status(
                             onu.state,
                             verified,
-                            desired
-                                .and_then(|d| d.management.as_ref())
-                                .is_some_and(|m| m.state == fttr_api::ManagementState::Online),
+                            desired.is_some_and(fttr_api::DeviceSync::cwmp_online),
                         )
                 },
                 identity: identity.clone(),
@@ -183,14 +191,7 @@ pub(crate) fn snapshot(
                     .unwrap_or_else(|| onu.hardware_version.clone()),
                 uptime_seconds: telemetry.uptime,
                 fec: Some(telemetry.fec),
-                data_path: (hardware.data_path)(
-                    onu.onu_id,
-                    &sn_str,
-                    telemetry
-                        .inventory
-                        .as_ref()
-                        .and_then(|sample| sample.current()),
-                ),
+                data_path,
                 wifi_mesh: WifiMeshStatus {
                     channel_2g: None,
                     channel_5g: None,
@@ -247,6 +248,7 @@ pub(crate) fn snapshot(
         switch_ports,
         downstream: hardware.downstream,
         sub_gateways,
+        recent_offline_onus: Some(engine.recent_offline_onus(observed_at)),
         telemetry_gateways,
         npu: hardware.npu,
     }
